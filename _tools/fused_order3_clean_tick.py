@@ -86,12 +86,12 @@ def _apply_resonant_bank_3d(
 ) -> torch.Tensor:
     """
     Узкополосный аддитивный банк подпространственных резонаторов Гаусса / Баттерворта в нуль-пространстве H_0:
-      null_gate(s) = sigmoid(-2.0 * (H_0_exp0(s) + 4.0)),
+      null_gate(s) = sigmoid(-2.0 * (H_0_exp0(s) + 8.0)),
       d2_k(s)      = 0.5 * sum_d (q_{k,d} * (phi_d(s) - c_{k,d}))^2,   q_{k,d} >= 0.0 (0.0 = ось прозрачна!),
       env_k(s)     = exp(-d2_k) при p_k <= 0.05, иначе 1 / (1 + d2_k^{p_k}) (плоская вершина Баттерворта!),
       delta_u(s)   = sum_k null_gate(s) * A_k * env_k(s) * du_k.
     """
-    null_gate = torch.sigmoid(-2.0 * (h0_exp0_g.float() + 4.0))              # [G, M, 1]
+    null_gate = torch.sigmoid(-2.0 * (h0_exp0_g.float() + 8.0))              # [G, M, 1]
     diff = phi_g.float().unsqueeze(-2) - res_center_g.float().unsqueeze(1)  # [G, M, 32, 16]
     q_eff = torch.clamp(res_q_g.float(), min=0.0, max=12.0).unsqueeze(1)    # [G, 1, 32, 16]
     d2 = torch.clamp(0.5 * torch.sum((diff * q_eff) * (diff * q_eff), dim=-1), min=0.0, max=40.0)  # [G, M, 32]
