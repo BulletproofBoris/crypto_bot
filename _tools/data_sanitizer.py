@@ -163,8 +163,7 @@ def clean_trades_df(df, key, processed_dir):
     if not missing_mask.any():
         return df
 
-    depth_key = "safetrade_depth" if key == "safetrade_trades" else "safetrade_quantus_depth"
-    depth_path = os.path.join(processed_dir, f"{depth_key}.parquet")
+    depth_path = os.path.join(processed_dir, "safetrade_depth.parquet")
 
     inferred = pd.Series(index=df.index, dtype="object")
     if os.path.exists(depth_path):
@@ -198,23 +197,8 @@ def clean_trades_df(df, key, processed_dir):
 
 
 def clean_onchain_df(df, key):
-    """Унифицирует схему ончейн-датасетов PRL и Quantus и заполняет пропуски при смене версий."""
+    """Унифицирует схему ончейн-датасета PRL и заполняет пропуски при смене версий."""
     if df.empty:
-        return df
-
-    if key == "quantus_onchain":
-        if "accounts_count" in df.columns:
-            if "total_accounts" in df.columns:
-                df["total_accounts"] = df["total_accounts"].combine_first(df["accounts_count"])
-            else:
-                df["total_accounts"] = df["accounts_count"]
-            df = df.drop(columns=["accounts_count"])
-        for c in df.columns:
-            if c not in ("timestamp", "date"):
-                df[c] = pd.to_numeric(df[c], errors="coerce")
-        state_cols = [c for c in ["block_height", "circulating_supply", "total_supply", "total_miners", "total_accounts", "total_transfers"] if c in df.columns]
-        if state_cols:
-            df[state_cols] = df[state_cols].ffill().bfill()
         return df
 
     if key == "prl_onchain":
@@ -256,14 +240,10 @@ def clean_onchain_df(df, key):
 
 
 def sanitize_dataset(df, key, processed_dir):
-    if key in (
-        "safetrade_depth", "safetrade_quantus_depth",
-        "bigone_depth", "bigone_quantus_depth",
-        "gate_depth", "ourbit_depth",
-    ):
+    if key in ("safetrade_depth", "bigone_depth", "gate_depth", "ourbit_depth"):
         return clean_orderbook_df(df, key)
-    if key in ("safetrade_trades", "safetrade_quantus_trades"):
+    if key == "safetrade_trades":
         return clean_trades_df(df, key, processed_dir)
-    if key in ("prl_onchain", "quantus_onchain"):
+    if key == "prl_onchain":
         return clean_onchain_df(df, key)
     return df

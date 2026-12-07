@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Production Data Labeling Engine for PRL/USDT and QUANTUS
-========================================================
+Production Data Labeling Engine for PRL/USDT
+============================================
 Поддерживает:
 1. Двойное квантование цены и ликвидности.
 2. Асимметричную эластичность стакана и кинематику волны.
@@ -45,7 +45,6 @@ def _worker_label_pair(args):
 COIN_CONFIG = {
     'prl': {'tick_size': 0.0001, 'typical_trade': 17.3, 'min_vol': 50.0},
     'prl_bo': {'tick_size': 0.0001, 'typical_trade': 17.3, 'min_vol': 50.0},
-    'quantus': {'tick_size': 0.0001, 'typical_trade': 2.2, 'min_vol': 2.0},
 }
 
 # Пороги квантильных плато (откалиброваны под естественное распределение импульса z)
@@ -526,7 +525,7 @@ def process_coin_labeling(
 
 def main():
     parser = argparse.ArgumentParser(description="Multi-Asset Dynamic Dataset Labeling Engine")
-    parser.add_argument("--coin", type=str, default="prl", choices=["prl", "quantus", "all"], help="Монета для разметки (по умолчанию prl)")
+    parser.add_argument("--coin", type=str, default="prl", choices=["prl", "all"], help="Монета для разметки (по умолчанию prl)")
     parser.add_argument("--horizon", type=str, default="5", help="Горизонт H или интервал (например: 5, '5,10,15', '5:Lmax:5', '5:30:5')")
     parser.add_argument("--ratio", type=str, default="4", help="Соотношение K=L/H или интервал (например: 4, '[3,4,5,6]', '3,4,5', '3:6')")
     parser.add_argument("--pairs", type=str, default="5:3,12:3.5,25:3,60:3", help="Явный список пар H:K через запятую (по умолчанию: '5:3,12:3.5,25:3,60:3')")
@@ -538,7 +537,7 @@ def main():
     parser.add_argument("--no-legacy-splits", action="store_true", help="Не сохранять отдельные train/val файлы")
     args = parser.parse_args()
     
-    coins = ["prl", "quantus"] if args.coin == "all" else [args.coin]
+    coins = ["prl"]
     all_records = []
     import gc
     for c in coins:

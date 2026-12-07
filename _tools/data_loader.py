@@ -13,12 +13,6 @@ prl = load_coin('prl')
 # prl.bigone_depth     -> DataFrame стакана BigONE
 # prl.onchain          -> DataFrame ончейн-метрик (высота блока, мемпул)
 
-quantus = load_coin('quantus')
-# quantus.safetrade_depth
-# quantus.bigone_depth
-# quantus.rhea_price
-# quantus.onchain      -> DataFrame ончейна (блок, майнеры, циркуляция)
-
 # 2. Загрузить макро-поводырей (BTC + NEAR 1s BBO):
 macro = load_macro()
 
@@ -69,7 +63,7 @@ class CoinData:
 def load_coin(coin: str, min_ts: Optional[Any] = None, skip_telemetry: bool = False) -> CoinData:
     """
     Загружает все датасеты по монете из структурированной папки data/processed/{coin}/.
-    Поддерживаемые монеты: 'prl', 'quantus'.
+    Поддерживаемые монеты: 'prl'.
     """
     coin = coin.lower()
     coin_dir = os.path.join(PROCESSED_DIR, coin)
@@ -113,7 +107,7 @@ def load_macro() -> pd.DataFrame:
 def load_rules(coin: Optional[str] = None) -> Dict[str, Any]:
     """
     Загружает актуальные торговые правила и статусы бирж из data/metadata/exchange_rules.json.
-    Если указан coin ('prl', 'quantus'), фильтрует правила для этой монеты.
+    Если указан coin ('prl'), фильтрует правила для этой монеты.
     """
     rules_file = os.path.join(METADATA_DIR, "exchange_rules.json")
     if not os.path.exists(rules_file):

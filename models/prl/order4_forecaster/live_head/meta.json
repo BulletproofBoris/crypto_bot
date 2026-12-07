@@ -1,0 +1,32 @@
+{
+  "channels": [
+    "ret_q15_180s",
+    "ret_q50_180s",
+    "ret_q85_180s",
+    "dip_q50_180s",
+    "dip_q80_180s",
+    "rip_q50_180s",
+    "rip_q80_180s",
+    "ret_q15_900s",
+    "ret_q50_900s",
+    "ret_q85_900s",
+    "dip_q50_900s",
+    "dip_q80_900s",
+    "rip_q50_900s",
+    "rip_q80_900s",
+    "log_vsell_900s",
+    "log_vbuy_900s",
+    "ret_q15_3600s",
+    "ret_q50_3600s",
+    "ret_q85_3600s",
+    "dip_q50_3600s",
+    "dip_q80_3600s",
+    "rip_q50_3600s",
+    "rip_q80_3600s",
+    "crash_prob_900s",
+    "pump_prob_900s"
+  ],
+  "subcent_start": 3016277,
+  "eval_start_rel": 1706801,
+  "n_rows": 1706801
+}

@@ -6,10 +6,12 @@ venv/
 Safetrade_API.txt
 SafeTrade_API
 _tools/*.json
+_tools/*secret*.json
+_tools/token.json
 *.pem
 *.key
 
-# Data
+# Data & Logs
 data
 data/
 *remote.csv
@@ -27,32 +29,19 @@ __pycache__/
 *.tmp
 *.tmp.*
 
-# Temporary trainer buffers & archives (canonical models live in models/prl/)
-archive_v1/
-trained_models/
-prl_ensemble_pack_*/
-prl_ensemble_pack_*.zip
+# Temporary buffers & WF window caches (canonical checkpoints live in models/prl/)
 scratch/
-models/prl/archive_run*/
-models/prl/lesson_*/
-models/prl/curriculum_v8/
-models/prl/gpu_pbt_swarm_v8/
 models/prl/variant_a_order1/
 models/prl/order2_wf/
-models/prl/walk_forward_ppo/recurrent_ppo_fold_*.pt
-models/prl/*_pre_*.pt
-models/prl/release_champion_v1_backup_*.pt
-models/prl/order3_champion/bak_*/
-models/prl/order3_champion/night_marathon_*/
-models/prl/order3_champion/islands/
-models/prl/order3_champion/global_best.pt
-models/prl/order3_champion/order3_champ_resume.pt
-models/prl/order3_champion/l83_*.pt
-models/prl/order3_champion/l84_*.pt
-models/prl/order3_champion/l86_*.pt
-models/prl/order3_champion/l87_*.pt
-models/prl/order3_champion/l88_*.pt
-models/prl/order3_champion/l89_*.pt
-models/prl/order3_champion/l90_*.pt
-models/quantus/
+models/prl/order1_wave_wf/
+models/prl/l98_o1_wf/
+models/prl/l98_o2_wf/
+models/prl/l98_wave_wf/
+models/prl/order4_forecaster/live_head_prev_refit/
+models/prl/order4_forecaster/*_backup*.json
+models/prl/rl_execution/live_seed_tail60.parquet
+models/prl/rl_execution/live_wallet_state.json
+models/prl/*_progress.pt
+models/prl/*_bak*.pt
+models/prl/*.bak*
 

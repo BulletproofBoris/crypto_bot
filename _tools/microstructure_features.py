@@ -20,7 +20,6 @@ FILTER_WINDOWS = (5, 20, 60, 300)
 
 TICK_SIZES = {
     "prl": 0.0001,
-    "quantus": 0.0001,
 }
 
 
@@ -138,8 +137,26 @@ def add_exchange_filter_bank(df_1s, prefix, coin="prl"):
     new_cols[f"{prefix}_log_slope_ratio"] = (np.log((bid_slope + 1.0) / (ask_slope + 1.0))).fillna(0.0)
 
     # Выпуклость стакана (Convexity топ-10) и затухание плотности вглубь
-    b10_q = sum(df_1s[f"{prefix}_bid_{k}_qty"].astype(float) for k in range(1, 11) if f"{prefix}_bid_{k}_qty" in df_1s.columns)
-    a10_q = sum(df_1s[f"{prefix}_ask_{k}_qty"].astype(float) for k in range(1, 11) if f"{prefix}_ask_{k}_qty" in df_1s.columns)
+    if f"{prefix}_bids_vol_top10" in df_1s.columns:
+        b10_q = df_1s[f"{prefix}_bids_vol_top10"].astype(float)
+    elif f"{prefix}_bid_6_qty" in df_1s.columns:
+        b10_q = sum(df_1s[f"{prefix}_bid_{k}_qty"].astype(float) for k in range(1, 11) if f"{prefix}_bid_{k}_qty" in df_1s.columns)
+    elif f"{prefix}_bid_convexity_top10" in df_1s.columns:
+        cv_b = df_1s[f"{prefix}_bid_convexity_top10"].astype(float).clip(-0.999999, 0.9999)
+        b10_q = np.maximum(b5_q, (2.0 * b5_q + cv_b) / np.maximum(1.0 - cv_b, 1e-5))
+    else:
+        b10_q = b5_q
+
+    if f"{prefix}_asks_vol_top10" in df_1s.columns:
+        a10_q = df_1s[f"{prefix}_asks_vol_top10"].astype(float)
+    elif f"{prefix}_ask_6_qty" in df_1s.columns:
+        a10_q = sum(df_1s[f"{prefix}_ask_{k}_qty"].astype(float) for k in range(1, 11) if f"{prefix}_ask_{k}_qty" in df_1s.columns)
+    elif f"{prefix}_ask_convexity_top10" in df_1s.columns:
+        cv_a = df_1s[f"{prefix}_ask_convexity_top10"].astype(float).clip(-0.999999, 0.9999)
+        a10_q = np.maximum(a5_q, (2.0 * a5_q + cv_a) / np.maximum(1.0 - cv_a, 1e-5))
+    else:
+        a10_q = a5_q
+
     b6_10_q = np.maximum(0.0, b10_q - b5_q)
     a6_10_q = np.maximum(0.0, a10_q - a5_q)
     new_cols[f"{prefix}_bid_convexity_top10"] = ((b6_10_q - b5_q) / (b10_q + 1.0)).fillna(0.0)
@@ -234,7 +251,7 @@ def add_exchange_filter_bank(df_1s, prefix, coin="prl"):
 
 def add_cross_exchange_and_macro_filters(merged, coin="prl"):
     """
-    Добавляет кросс-биржевые опережающие фильтры (Lead-Lag BigONE/Rhea -> SafeTrade),
+    Добавляет кросс-биржевые опережающие фильтры (Lead-Lag BigONE/Gate/Ourbit -> SafeTrade),
     адаптивные Z-score межбиржевого спреда и многомасштабные доходности поводырей BTC/NEAR.
     Удаляет нестационарные накопительные счётчики.
     """
@@ -306,18 +323,6 @@ def add_cross_exchange_and_macro_filters(merged, coin="prl"):
             ext_vol_5s = ext_vol.rolling(5, min_periods=1).mean()
             ext_vol_60s = ext_vol.rolling(60, min_periods=1).mean()
             new_cols[f"{ext_name}_volume_surge_5_60"] = (ext_vol_5s / (ext_vol_60s + 0.05)).fillna(0.0)
-
-    if "RHEA_price_usd" in merged.columns and "ST_mid_price" in merged.columns:
-        rhea_diff_ticks = (merged["RHEA_price_usd"] - merged["ST_mid_price"]) / tick
-        new_cols["arb_rhea_diff_ticks"] = rhea_diff_ticks
-        for w in (5, 20, 60, 300):
-            new_cols[f"RHEA_ret_{w}s_ticks"] = (
-                merged["RHEA_price_usd"] - merged["RHEA_price_usd"].shift(w)
-            ).fillna(0.0) / tick
-        for w in (60, 300):
-            ema_r = rhea_diff_ticks.ewm(span=w, adjust=False).mean()
-            std_r = rhea_diff_ticks.rolling(w, min_periods=5).std().fillna(0.0)
-            new_cols[f"arb_rhea_zscore_{w}s"] = (rhea_diff_ticks - ema_r) / (std_r + 0.25)
 
     # Многомасштабные доходности макро-поводырей (в базисных пунктах bps = 1e4 * pct)
     for m_asset in ("btc", "near"):

@@ -15,7 +15,7 @@ Key Properties:
 """
 
 import os
-os.environ["CUPY_CACHE_DIR"] = str((os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scratch", ".cupy_cache"))))
+os.environ["CUPY_CACHE_DIR"] = "/tmp/crypto_bot_jit/.cupy_cache"
 import sys
 import json
 import time
@@ -30,18 +30,75 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import xgboost as xgb
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 warnings.filterwarnings("ignore")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from order1_research_lab import (
-    NUM_CLASSES, compute_evaluation_metrics
-)
 from data_labeler import compute_single_horizon_labels
+
+NUM_CLASSES = 7
+_CLASSES_7 = np.array([-3, -2, -1, 0, 1, 2, 3], dtype=np.int64)
+
+
+def compute_evaluation_metrics(y_true: np.ndarray, probs: np.ndarray, prefix: str = "") -> dict[str, float]:
+    from sklearn.metrics import log_loss, roc_auc_score
+
+    n_samples = len(y_true)
+    y_true_06 = y_true.copy()
+    probs_clipped = np.clip(probs, 1e-15, 1.0 - 1e-15)
+    probs_clipped /= probs_clipped.sum(axis=1, keepdims=True)
+    try:
+        ll = float(log_loss(y_true_06, probs_clipped, labels=list(range(NUM_CLASSES))))
+    except Exception:
+        ll = float("nan")
+    classes_present = np.unique(y_true_06)
+    auc_macro = auc_weighted = 0.50
+    if len(classes_present) > 1:
+        sub_probs = probs_clipped[:, classes_present]
+        sub_probs = sub_probs / sub_probs.sum(axis=1, keepdims=True)
+        try:
+            auc_macro = float(roc_auc_score(y_true_06, sub_probs, multi_class="ovr", average="macro", labels=classes_present))
+        except Exception:
+            pass
+        try:
+            auc_weighted = float(roc_auc_score(y_true_06, sub_probs, multi_class="ovr", average="weighted", labels=classes_present))
+        except Exception:
+            pass
+    exp_return = np.sum(probs_clipped * _CLASSES_7[np.newaxis, :], axis=1)
+    true_ticks = _CLASSES_7[y_true_06]
+    pred_classes_06 = np.argmax(probs_clipped, axis=1)
+    non_zero_mask = true_ticks != 0
+    if non_zero_mask.sum() > 0:
+        pred_direction = np.sign(exp_return[non_zero_mask])
+        true_direction = np.sign(true_ticks[non_zero_mask])
+        dir_correct = float((pred_direction == true_direction).mean())
+        confident_mask = np.abs(exp_return[non_zero_mask]) > 0.02
+        confident_dir_acc = float((pred_direction[confident_mask] == true_direction[confident_mask]).mean()) if confident_mask.sum() > 0 else dir_correct
+        non_zero_recall = float(confident_mask.sum() / max(1, non_zero_mask.sum()))
+    else:
+        dir_correct, confident_dir_acc, non_zero_recall = 0.50, 0.50, 0.0
+    ic = float(np.corrcoef(exp_return, true_ticks)[0, 1]) if (np.std(exp_return) > 1e-8 and np.std(true_ticks) > 1e-8) else 0.0
+    confidences = np.max(probs_clipped, axis=1)
+    accuracies = pred_classes_06 == y_true_06
+    bin_boundaries = np.linspace(0, 1, 11)
+    ece = sum(
+        (int(m.sum()) / max(1, n_samples)) * abs(float(accuracies[m].mean()) - float(confidences[m].mean()))
+        for i in range(10)
+        if (m := (confidences > bin_boundaries[i]) & (confidences <= bin_boundaries[i + 1])).sum() > 0
+    )
+    pfx = f"{prefix}_" if prefix else ""
+    return {
+        f"{pfx}loss": round(ll, 4),
+        f"{pfx}auc_macro": round(auc_macro, 4),
+        f"{pfx}auc_weighted": round(auc_weighted, 4),
+        f"{pfx}dir_acc": round(dir_correct * 100.0, 2),
+        f"{pfx}conf_dir_acc": round(confident_dir_acc * 100.0, 2),
+        f"{pfx}non_zero_recall": round(non_zero_recall * 100.0, 2),
+        f"{pfx}ic": round(ic, 4),
+        f"{pfx}ece": round(float(ece) * 100.0, 2),
+    }
 
 # ─── Configuration (Expanded up to 48h Statistical Ceiling H = 1800s / 30m) ───
 CORE_HORIZONS = [1, 2, 5, 10, 20, 40, 80, 160]
@@ -56,16 +113,10 @@ VENUE = "ST"
 
 WIN_TRAIN = 172800  # 48 hours
 WIN_STEP  = 43200   # 12 hours
-EPOCHS_NN = 20
-BATCH_SIZE = 4096
 
 PARQUET_PATH = BASE_DIR / "data" / "features" / "prl_1s_features.parquet"
 OUTPUT_DIR   = BASE_DIR / "models" / "prl" / "variant_a_order1"
 FEATS_PATH   = BASE_DIR / "data" / "features" / "selected_features.json"
-
-
-def get_seq_len(H: int) -> int:
-    return min(max(1, int(round(H * K_STAR[H]))), MAX_SEQ_LEN)
 
 
 def get_window_bounds(total_rows: int, win_idx: int) -> tuple[int, int, int, int]:
@@ -314,7 +365,7 @@ def main():
     print("=" * 70)
     print(f"  PROCESS WORKER [{assigned_device}] — PID: {os.getpid()}")
     print(f"  Assigned Windows ({len(win_list)}): {win_list[:10]}...")
-    print(f"  Batch Size: {BATCH_SIZE} | Epochs: {EPOCHS_NN} | Device: {assigned_device} | Force: {args.force}")
+    print(f"  Device: {assigned_device} | Force: {args.force}")
     print("=" * 70, flush=True)
 
     with open(FEATS_PATH) as f:

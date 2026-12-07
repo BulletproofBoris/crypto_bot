@@ -1,17 +1,17 @@
-# Текущий контекст проекта (SafeTrade Order-3 v2 Nonlinear Modular Engine `L86..L89` + Боевой релиз `L89_V2_Joint_50_50` + 100% Нейросетевая Канарейка `L90`)
+# Текущий контекст проекта (`Order-9 Sovereign`: `order9_sovereign_v1`, `160D → 38D TeacherBlend`)
 
-- **Актуальная база данных и единый каузальный конвейер `Signal Stack v7 (96D)`:**
-  - Единая команда обновления базы и Walk-Forward моделей: `_tools/update_data_pipeline_96d.py` (напрямую собирает `96D` `DEC + RAW` из `88D + LOB` через `_tools/build_hybrid_market_obs_96d.py`).
-  - Физика внутриспредовых заявок в `_tools/fused_order3_clean_tick.py` откалибрована по живой телеметрии VPS (`in_sp_bid_cap = 0.62`, асимметричный кубический спад пассивных выкупов на высоком `Ask1 - 1 тик`).
+- **Актуальная боевая архитектура (`Order-9 Sovereign`):**
+  - Ядро управления: `compute_order9_sovereign_step` в `_tools/order4_optimal_control_engine.py` + адаптер `_tools/order4_live_bridge.py` (`Order4LiveBridge`).
+  - Конфигурация и параметры: `models/prl/order4_forecaster/order4_champion_passport.json` (`o6_cfg26` для `Storm`, `o7_cfg26` для `Macro-Calm`, `bull_cfg10` для `Bull Surge`, `en_smart_ask = 1`, `tcn_weight = 0.0`, `en_soft_regime = 0`, `en_vault_pool = 0`).
+  - Веса прогнозирования (`models/prl/order4_forecaster/live_head/`): `26` бустеров `o4_*.ubj` + `14` глубоких учителей `dx_*.ubj` + 3-сидовая pure-NumPy сеть `o8_neural16_3seed.npz`.
+  - Транспорт и скорость на VPS (`81.19.137.18`): Zero-Disk-IO RAM-шина `/dev/shm/crypto_bot_rt/` (`_tools/shm_bbo_bus.py`) + оптимизированный потоковый генератор фич (`_tools/live_feature_updater.py`, ~201–224 ms на 1 Гц тик).
 
-- **Боевая архитектура `Order-3 v2` (`L86 -> L89`, `_tools/train_order3_v2_modular_curriculum.py`):**
-  - Память `64D` (`~30м / ~120м`), персональные нелинейные `Residual-SwiGLU` башни специалистов (`256 -> 96 [48 gated] -> 58`) и двухкаскадный вентильный Оркестратор `386D` (`0.00e+00` паритет `Sim/Live`, `CPU p50 = 2.54 ms`).
-  - Чемпион **`L89_V2_Joint_50_50`** (`models/prl/release_champion_v1.pt`): `4W_Score = +626.22 bp` (против `+586.56 bp` у `L84`), `RAW_Calib = +647.74 bp` (`+2.27%/сут`, `52.5` сделок).
+- **Каузальный конвейер данных и переобучения:**
+  - Обновление данных и реестра: `_tools/sync_live_exchange_and_bot_ledger.py` (`--net-download` / `--local-rebuild`).
+  - Чистый мир `TAPE_CLEAN` и абляции: `_tools/build_order9_clean_tape_world.py`, `_tools/build_order9_tcn16_21d.py`, `_tools/sim_order9_sovereign.py`, `_tools/run_order9_sovereign_research.py`.
+  - Авто-рефит 38D голов: `_tools/auto_refit_order9_rolling.py` → `_tools/train_order8_live_heads.py` → автоматический `Shadow Parity Gate` (`_tools/test_order4_parity.py`).
 
-- **100% Нейросетевая Канарейка со своим Оркестратором (`L90`, `_tools/train_l90_neural_canary.py`):**
-  - Без единого эмпирического порога спреда/таймера на точном бюджете `$22` (`8 PRL`) обучены нелинейный специалист `Mode #0` (`L90a`, `+45.97 bp RAW`) и его персональный двухкаскадный Оркестратор `Mode #0 <-> Mode #3` (`L90b`) -> **`models/prl/canary_neural_v1.pt`** (`Orch_DEC35_RAW65`: на `11 × 24h` `+630.37 bp DEC` / `+442.87 bp RAW`, `MaxDD = 4.98% / 5.55%`, `171–196` сделок при `76% Mode#0 / 23% Mode#3` и `0.00%` потерь на медвежьем 20ч хвосте).
-
-- **Боевой сервер VPS (`81.19.137.18`), строго изолированный субаккаунт `...6C9`:**
-  - Активен сервис `live-rl-prl-l9.service`: основной контур работает на `release_champion_v1.pt` (`L89_V2_Joint_50_50`), а изолированный зонд `_tools/canary_scalp_probe.py` — на собственном нейро-движке `models/prl/canary_neural_v1.pt` (`<= 8 PRL`, стоп-кран `-$2.50 / 80` раундов).
+- **Вспомогательные модели (`deploy_vps.py`):**
+  - Резервный `Order-3` чекпоинт: `models/prl/release_champion_v1.pt`, канарейка широкого спреда: `models/prl/canary_neural_v1.pt`, ZCA-отбеливатель: `models/prl/l103_whitener_live.pt`, `order25_live/*.ubj` и WF-бустеры `win_*`.
 
 - **Важное правило:** НЕ читай `.log` файлы целиком! Используй только `tail -n 20` или `manage_task`.

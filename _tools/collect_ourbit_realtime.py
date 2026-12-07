@@ -18,6 +18,14 @@ import time
 from datetime import datetime, timezone
 from curl_cffi import requests
 
+try:
+    from _tools.shm_bbo_bus import write_shm_bbo
+except Exception:
+    try:
+        from shm_bbo_bus import write_shm_bbo
+    except Exception:
+        def write_shm_bbo(*args, **kwargs): pass
+
 # Очистка невалидного локального прокси при локальном запуске
 for _var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
     if "127.0.0.1:2080" in os.environ.get(_var, ""):
@@ -259,6 +267,12 @@ async def fetch_pair(session: requests.AsyncSession, pair_info: dict) -> None:
 
                 with open(depth_file, "a", newline="", encoding="utf-8") as f:
                     csv.writer(f).writerow(row)
+                try:
+                    bq5 = sum(x[1] for x in b_pq[:5])
+                    aq5 = sum(x[1] for x in a_pq[:5])
+                    write_shm_bbo("ourbit", time.time(), b1_p, b_pq[0][1] if b_pq else 0.0, a1_p, a_pq[0][1] if a_pq else 0.0, bq5, aq5)
+                except Exception:
+                    pass
 
         # 2. Обработка сделок с детерминированным уникальным синтетическим ID
         if isinstance(trades_resp, Exception):

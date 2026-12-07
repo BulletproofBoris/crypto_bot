@@ -9,6 +9,14 @@ from datetime import datetime, timezone
 import traceback
 from curl_cffi import requests
 
+try:
+    from _tools.shm_bbo_bus import write_shm_bbo
+except Exception:
+    try:
+        from shm_bbo_bus import write_shm_bbo
+    except Exception:
+        def write_shm_bbo(*args, **kwargs): pass
+
 def notify_systemd(state="WATCHDOG=1"):
     """Отправляет сигнал сторожевому таймеру systemd (WatchdogSec)."""
     sock_path = os.environ.get("NOTIFY_SOCKET")
@@ -196,6 +204,12 @@ async def fetch_pair(session, pair_info):
 
                 with open(depth_file, "a", newline="") as f:
                     csv.writer(f).writerow(row)
+                try:
+                    bq5 = sum(x[1] for x in b_pq[:5])
+                    aq5 = sum(x[1] for x in a_pq[:5])
+                    write_shm_bbo("bigone", time.time(), b1_p, b_pq[0][1] if b_pq else 0.0, a1_p, a_pq[0][1] if a_pq else 0.0, bq5, aq5)
+                except Exception:
+                    pass
 
         # 2. Process Trades
         if isinstance(trades_resp, Exception):

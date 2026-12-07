@@ -30,56 +30,50 @@ from _tools.vps_config import VPS_HOST, create_ssh_client
 
 STATE_PATH = BASE_DIR / "data" / "logs" / ".vps_sync_state.json"
 CODE_FILES = (
+    "_tools/system_resources.py",
     "_tools/vps_config.py",
-    "_tools/order_orchestrator.py",
     "_tools/live_rl_trader.py",
     "_tools/order3_live_bridge.py",
+    "_tools/order4_optimal_control_engine.py",
+    "_tools/order4_live_bridge.py",
+    "_tools/order4_physical_forecaster.py",
+    "_tools/shm_bbo_bus.py",
+    "_tools/build_l103_full_knowledge_state.py",
     "_tools/canary_scalp_probe.py",
     "_tools/fused_order3_clean_tick.py",
-    "_tools/l28_live_bridge.py",
-    "_tools/fused_l28_hierarchical_subcent_tick.py",
-    "_tools/hierarchical_regime_tree.py",
-    "_tools/build_l28_hierarchical_cache.py",
-    "_tools/l27_live_bridge.py",
-    "_tools/fused_l27_multimodal_tick.py",
-    "_tools/l26_live_bridge.py",
-    "_tools/fused_l26_endogenous_tick.py",
-    "_tools/fused_l25_regulator_tick.py",
-    "_tools/build_bo_swarm_36d_cache.py",
     "_tools/microstructure_features.py",
     "_tools/live_feature_updater.py",
-    "_tools/vectorized_free_multi_order_env.py",
-    "_tools/swarm_router.py",
-    "_tools/learned_regime_router.py",
-    "_tools/multitask_lob_net.py",
-    "_tools/cross_venue_first_order_net.py",
-    "_tools/fast_neural_engine.py",
     "_tools/collect_safetrade_realtime.py",
     "_tools/collect_bigone_realtime.py",
     "_tools/collect_gate_realtime.py",
     "_tools/collect_ourbit_realtime.py",
     "_tools/collect_binance_macro.py",
+    "_tools/collect_onchain_and_rules.py",
     "_tools/watchdog_collectors.py",
-    "_tools/train_rl_execution.py",
     "_tools/rotate_and_upload.py",
     "_tools/trim_telemetry_inplace.py",
-    "_tools/collect_onchain_and_rules.py",
     "_tools/vps_kpd_audit.py",
 )
 AUX_MODEL_FILES = (
+    "models/prl/order4_forecaster/order4_champion_passport.json",
     "models/prl/canary_neural_v1.pt",
-    "models/prl/cross_venue_first_order/cross_venue_first_order_v1.pt",
-    "models/prl/hierarchical_tree_index_l28.json",
-    "models/prl_bo/hierarchical_tree_index_l28.json",
-    "data/features/selected_features_prl_h8s.json",
+    "models/prl/l103_whitener_live.pt",
     "data/features/selected_features.json",
+    "data/features/selected_features_stationary_v2.json",
 )
 CHAMP_FILE = "models/prl/release_champion_v1.pt"
 
 
 def _discover_latest_wf_ubj_files() -> list[str]:
     rels: list[str] = []
-    for sub in ("models/prl/variant_a_order1", "models/prl/order2_wf", "models/prl/order1_wave_wf"):
+    for sub in (
+        "models/prl/variant_a_order1",
+        "models/prl/order2_wf",
+        "models/prl/order1_wave_wf",
+        "models/prl/l98_o1_wf",
+        "models/prl/l98_wave_wf",
+        "models/prl/l98_o2_wf",
+    ):
         d_root = BASE_DIR / sub
         if not d_root.exists():
             continue
@@ -91,6 +85,10 @@ def _discover_latest_wf_ubj_files() -> list[str]:
     if o25_root.exists():
         for f25 in sorted(o25_root.glob("*.ubj")):
             rels.append(str(f25.relative_to(BASE_DIR)))
+    o4_root = BASE_DIR / "models/prl/order4_forecaster/live_head"
+    if o4_root.exists():
+        for f4 in sorted(list(o4_root.glob("*.ubj")) + list(o4_root.glob("*.npz"))):
+            rels.append(str(f4.relative_to(BASE_DIR)))
     return rels
 
 
@@ -125,6 +123,16 @@ def main():
         action="store_true",
         help="Выгрузить код/модели на VPS и остановить сервис без запуска торговли",
     )
+    parser.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Только чтение статуса сервиса, последних тиков и КПД на VPS без загрузки файлов и без рестарта",
+    )
+    parser.add_argument(
+        "--git-push",
+        action="store_true",
+        help="Явно выполнить git commit & push после деплоя на VPS",
+    )
     args = parser.parse_args()
 
     prev_state = {}
@@ -157,6 +165,17 @@ def main():
     print(f"🔌 Подключение к боевому VPS ({VPS_HOST or 'configured host'})...")
     ssh = create_ssh_client(timeout=15.0)
     try:
+        if args.audit_only:
+            cmd = (
+                "echo '=== SERVICE ==='; systemctl is-active live-rl-prl-l9.service; "
+                "echo '=== FILLS & HOT-RELOADS ==='; grep -E '24-SLOT FILL|HOT-RELOAD CHAMPION' /opt/crypto_bot/data/logs/live_rl_trader.log | tail -n 20; "
+                "echo '=== LOG (last 40 lines) ==='; tail -n 40 /opt/crypto_bot/data/logs/live_rl_trader.log"
+            )
+            _, out_t, _ = ssh.exec_command(cmd)
+            print(out_t.read().decode("utf-8", errors="ignore").strip())
+            from _tools.vps_kpd_audit import print_vps_kpd_summary
+            print_vps_kpd_summary(ssh)
+            return
         if changed_code or changed_aux or changed_champ:
             rem_dirs = sorted({f"/opt/crypto_bot/{Path(r).parent}" for r in (changed_code + changed_aux + [CHAMP_FILE])})
             if rem_dirs:
@@ -226,7 +245,7 @@ def main():
 
         cmd = (
             "echo '=== SERVICE ==='; systemctl is-active live-rl-prl-l9.service; "
-            "echo '=== FILLS & HOT-RELOADS ==='; grep -E '24-SLOT FILL|HOT-RELOAD CHAMPION' /opt/crypto_bot/data/logs/live_rl_trader.log | tail -n 20; "
+            "echo '=== FILLS & HOT-RELOADS ==='; grep -E '24-SLOT FILL|O4-v2 PLACE|O4-v2 CANCEL|HOT-RELOAD|ORDER-4 v2' /opt/crypto_bot/data/logs/live_rl_trader.log | tail -n 25; "
             "echo '=== LOG (last 40 lines) ==='; tail -n 40 /opt/crypto_bot/data/logs/live_rl_trader.log"
         )
         _, out_t, _ = ssh.exec_command(cmd)
@@ -236,24 +255,19 @@ def main():
     finally:
         ssh.close()
 
-    # Автоматическая фиксация и отправка (git commit & push) кода и актуального Чемпиона в Git
+    if not args.git_push:
+        return
     try:
         subprocess.run(
             [
                 "git",
                 "add",
+                "README.md",
                 "STATUS_CONTEXT.md",
                 "models/prl/release_champion_v1.pt",
                 "models/prl/canary_neural_v1.pt",
-                "models/prl/cross_venue_first_order",
+                "models/prl/l103_whitener_live.pt",
                 "models/prl/order25_live",
-                "models/prl/order3_champion/l85_dualsoup_50d_50r.pt",
-                "models/prl/order3_champion/order3_champ_latest.pt",
-                "models/prl/order3_champion/order3_soup_top3.pt",
-                "models/prl/order1_wave_wf/walkforward_wave_summary.json",
-                "models/prl/order1_wave_wf/win_82/metrics.json",
-                "models/prl/order1_wave_wf/win_88",
-                "models/prl/order1_wave_wf/win_89",
                 "_tools",
             ],
             cwd=str(BASE_DIR),

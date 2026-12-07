@@ -307,7 +307,7 @@ def build_features_for_coin(coin_name, macro_df=None, force_full=False):
     cut_utc = (last_ts - pd.Timedelta(hours=2, minutes=15)).tz_convert('UTC') if last_ts is not None else None
     cdata = load_coin(coin, min_ts=cut_utc, skip_telemetry=True)
     if last_ts is not None:
-        for k_df in ['safetrade_depth', 'safetrade_trades', 'bigone_depth', 'bigone_trades', 'gate_depth', 'gate_trades', 'ourbit_depth', 'ourbit_trades', 'rhea_price', 'onchain']:
+        for k_df in ['safetrade_depth', 'safetrade_trades', 'bigone_depth', 'bigone_trades', 'gate_depth', 'gate_trades', 'ourbit_depth', 'ourbit_trades', 'onchain']:
             if k_df in cdata and cdata[k_df] is not None and not cdata[k_df].empty and 'timestamp' in cdata[k_df].columns:
                 ts_s = cdata[k_df]['timestamp']
                 c_cut = cut_utc.tz_localize(None) if ts_s.dt.tz is None else cut_utc
@@ -332,30 +332,6 @@ def build_features_for_coin(coin_name, macro_df=None, force_full=False):
             # Освобождаем сырые данные после обработки
             l2_tasks[i] = (t[0], None, None)
             gc.collect()
-
-    # 3. Rhea Finance (Quantus)
-    if 'rhea_price' in cdata and not cdata.rhea_price.empty:
-        df_rh = cdata.rhea_price.copy()
-        if df_rh['timestamp'].dt.tz is None:
-            df_rh['timestamp'] = df_rh['timestamp'].dt.tz_localize('UTC').dt.tz_convert('Europe/Moscow')
-        else:
-            df_rh['timestamp'] = df_rh['timestamp'].dt.tz_convert('Europe/Moscow')
-        df_rh = df_rh.sort_values('timestamp').drop_duplicates('timestamp').set_index('timestamp')
-        rhea_cols = [c for c in [
-            'price_usd', 'price_native', 'liquidity_usd', 'base_reserve', 'quote_reserve',
-            'volume_5m', 'buys_5m', 'sells_5m', 'volume_1h', 'volume_24h',
-            'buys_1h', 'sells_1h', 'buys_24h', 'sells_24h',
-            'price_change_5m', 'price_change_1h', 'price_change_24h'
-        ] if c in df_rh.columns]
-        rhea_1s = df_rh[rhea_cols].apply(pd.to_numeric, errors='coerce').resample('1s').ffill()
-        if 'buys_5m' in rhea_1s.columns and 'sells_5m' in rhea_1s.columns:
-            tot_tx5 = (rhea_1s['buys_5m'] + rhea_1s['sells_5m']).replace(0, np.nan)
-            rhea_1s['tx_imbalance_5m'] = ((rhea_1s['buys_5m'] - rhea_1s['sells_5m']) / tot_tx5).fillna(0)
-        if 'base_reserve' in rhea_1s.columns:
-            rhea_1s['reserve_flow_60s_bps'] = (-rhea_1s['base_reserve'].pct_change(60) * 1e4).fillna(0)
-            rhea_1s['reserve_flow_300s_bps'] = (-rhea_1s['base_reserve'].pct_change(300) * 1e4).fillna(0)
-        rhea_1s.columns = [f"RHEA_{c}" for c in rhea_1s.columns]
-        parts.append(('RHEA', rhea_1s))
 
     if not parts:
         print(f"{Fore.RED}❌ Нет рыночных данных для монеты {coin}!{Style.RESET_ALL}")
@@ -399,14 +375,7 @@ def build_features_for_coin(coin_name, macro_df=None, force_full=False):
             q_sold = 100.0 / (merged['ST_eff_sell_vwap_100'].replace(0, np.nan) * 0.999)
             merged['q_prl_accum_gain_100usd'] = (q_bought - q_sold).fillna(0)
 
-    # Арбитражные фичи для Rhea (DEX vs CEX)
-    if 'RHEA_price_usd' in merged.columns:
-        if 'ST_mid_price' in merged.columns:
-            merged['arb_rhea_diff_st'] = merged['RHEA_price_usd'] - merged['ST_mid_price']
-        if 'BO_mid_price' in merged.columns:
-            merged['arb_rhea_diff_bo'] = merged['RHEA_price_usd'] - merged['BO_mid_price']
-
-    # 4. Ончейн фичи
+    # 3. Ончейн фичи
     if 'onchain' in cdata and not cdata.onchain.empty:
         print("  Добавление ончейн-метрик...")
         df_on = cdata.onchain.copy()
@@ -537,7 +506,7 @@ def build_features_for_coin(coin_name, macro_df=None, force_full=False):
         'BO_mid_price', 'BO_micro_price', 'BO_spread', 'BO_bid_1_price', 'BO_ask_1_price',
         'GATE_mid_price', 'GATE_micro_price', 'GATE_spread', 'GATE_bid_1_price', 'GATE_ask_1_price',
         'OUR_mid_price', 'OUR_micro_price', 'OUR_spread', 'OUR_bid_1_price', 'OUR_ask_1_price',
-        'RHEA_price_usd', 'RHEA_price_native', 'macro_btc_mid', 'macro_near_mid',
+        'macro_btc_mid', 'macro_near_mid',
         'ONCHAIN_block_height'
     }
     f64_to_f32 = [
@@ -596,26 +565,14 @@ def build_features_for_coin(coin_name, macro_df=None, force_full=False):
     print(f"{Fore.GREEN}✅ [{coin.upper()}] Датасет признаков сохранен: {os.path.basename(out_file)} ({size_mb:.2f} MB)")
     print(f"   Строк: {len(merged):,} | Признаков: {len(merged.columns)} | Период: {merged.index.min()} -> {merged.index.max()}{Style.RESET_ALL}")
 
-    # Для PRL сохраняем также merged_1s_base.parquet для обратной совместимости (через symlink)
-    if coin == 'prl':
-        legacy_out = os.path.join(out_dir, "merged_1s_base.parquet")
-        try:
-            if os.path.islink(legacy_out) or os.path.exists(legacy_out):
-                os.remove(legacy_out)
-            os.symlink(os.path.basename(out_file), legacy_out)
-            print(f"   (Создана быстрая ссылка: {os.path.basename(legacy_out)} -> {os.path.basename(out_file)})")
-        except Exception:
-            merged.to_parquet(legacy_out, compression='zstd')
-            print(f"   (Также сохранен legacy файл: {os.path.basename(legacy_out)})")
-
     del merged
     import gc
     gc.collect()
     return True
 
 def main():
-    parser = argparse.ArgumentParser(description="Синхронизация и построение 1-секундного базового датасета (PRL, QUANTUS).")
-    parser.add_argument("--coin", type=str, default="all", choices=["prl", "quantus", "all"], help="Монета для генерации (по умолчанию all).")
+    parser = argparse.ArgumentParser(description="Синхронизация и построение 1-секундного базового датасета PRL.")
+    parser.add_argument("--coin", type=str, default="prl", choices=["prl", "all"], help="Монета для генерации (по умолчанию prl).")
     parser.add_argument("--sync", action="store_true", help="Сначала выполнить синхронизацию с Google Drive и VPS.")
     parser.add_argument("--full", action="store_true", help="Принудительная полная пересборка с нуля.")
     args = parser.parse_args()
@@ -629,7 +586,7 @@ def main():
     print(f"{Fore.CYAN}==================================================={Style.RESET_ALL}")
 
     macro_df = load_macro()
-    coins = ["prl", "quantus"] if args.coin == "all" else [args.coin]
+    coins = ["prl"]
 
     import gc
     for c in coins:

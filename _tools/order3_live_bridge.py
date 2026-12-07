@@ -12,6 +12,7 @@ Order-3 Continuous RL Live Bridge (100% Data-Driven & Scale-Invariant)
 """
 
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -39,11 +40,23 @@ from _tools.fused_order3_clean_tick import (
     REG_H_DIM_ORDER3,
     MAX_RES_BANDS_ORDER3,
     RES_PHI_DIM_ORDER3,
+    M_KERN_ORDER3,
+    L110_STRAT_START,
+    KERN_VOL_MODE_DIM_ORDER3,
+    KERN_RANK_ORDER3,
+    K_WHITE_ORDER3,
+    L500_LADDER_DIM_ORDER3,
+    KERN_STATE_DIM_ORDER3,
     TOKEN_REFILL_PER_SEC_ORDER3,
     TOKEN_BUCKET_CAP_ORDER3,
     _apply_resonant_bank_3d,
+    _eval_simplex_kernel_moe_3d,
     _extract_resonant_phi_16d,
     _fanned_slot_softmax,
+    _l500_drop_pct_to_vol_bid,
+    _l500_rise_pct_to_vol_ask,
+    _l500_vol_to_drop_pct_bid,
+    _l500_vol_to_rise_pct_ask,
     _normalize_agent_z110_per_block,
     _scale_mkt_44d,
 )
@@ -64,15 +77,9 @@ class Order3LiveInferenceEngine:
         self.device = torch.device(device)
         p = Path(checkpoint_path) if checkpoint_path is not None else DEFAULT_CHAMP_PATH
         if not p.exists():
-            for cand in [
-                BASE_DIR / "models/prl/release_champion_v1.pt",
-                BASE_DIR / "models/prl/release_champion_v2.pt",
-                BASE_DIR / "models/prl/order3_champion/global_best.pt",
-                BASE_DIR / "models/prl/order3_champion/order3_champ_latest.pt",
-            ]:
-                if cand.exists():
-                    p = cand
-                    break
+            cand = BASE_DIR / "models/prl/release_champion_v1.pt"
+            if cand.exists():
+                p = cand
 
         ck = torch.load(p, map_location="cpu", weights_only=False)
         self.pure_endogenous = bool(ck.get("pure_endogenous", True))
@@ -291,20 +298,129 @@ class Order3LiveInferenceEngine:
                 self.res_p = ck["res_p"].to(dtype=torch.float32, device=self.device).view(1, 1, MAX_RES_BANDS_ORDER3)
             else:
                 self.res_p = torch.zeros((1, 1, MAX_RES_BANDS_ORDER3), dtype=torch.float32, device=self.device)
+            if "res_phi_mean" in ck and ck["res_phi_mean"].numel() == RES_PHI_DIM_ORDER3:
+                self.res_phi_mean = ck["res_phi_mean"].to(dtype=torch.float32, device=self.device).view(1, 1, RES_PHI_DIM_ORDER3)
+            else:
+                self.res_phi_mean = torch.zeros((1, 1, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=self.device)
+            if "res_phi_proj" in ck and ck["res_phi_proj"].numel() == RES_PHI_DIM_ORDER3 * RES_PHI_DIM_ORDER3:
+                self.res_phi_proj = ck["res_phi_proj"].to(dtype=torch.float32, device=self.device).view(1, RES_PHI_DIM_ORDER3, RES_PHI_DIM_ORDER3)
+            else:
+                self.res_phi_proj = torch.eye(RES_PHI_DIM_ORDER3, dtype=torch.float32, device=self.device).unsqueeze(0)
         else:
             self.res_amp = torch.zeros((1, 1, MAX_RES_BANDS_ORDER3), dtype=torch.float32, device=self.device)
             self.res_center = torch.zeros((1, MAX_RES_BANDS_ORDER3, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=self.device)
             self.res_q = torch.ones((1, MAX_RES_BANDS_ORDER3, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=self.device)
             self.res_du = torch.zeros((1, MAX_RES_BANDS_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=self.device)
             self.res_p = torch.zeros((1, 1, MAX_RES_BANDS_ORDER3), dtype=torch.float32, device=self.device)
+            self.res_phi_mean = torch.zeros((1, 1, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=self.device)
+            self.res_phi_proj = torch.eye(RES_PHI_DIM_ORDER3, dtype=torch.float32, device=self.device).unsqueeze(0)
 
-        # Внутреннее состояние (48D память + Liquid-вентили роутера и плана!)
+        # Simplex Mahalanobis–Subbotin Kernel-MoE (M=32, 296D, при alpha=-100 -> 0.00e+00 паритет с H_0!):
+        if "kern_alpha" in ck and ck["kern_alpha"].numel() in (16, M_KERN_ORDER3):
+            m_in = int(ck["kern_alpha"].numel())
+            ka_in = ck["kern_alpha"].to(dtype=torch.float32).view(1, 1, m_in)
+            kp_in = ck["kern_p"].to(dtype=torch.float32).view(1, 1, m_in)
+            kpr_in = ck["kern_proj"].to(dtype=torch.float32).view(m_in, KERN_RANK_ORDER3, -1)
+            kmu_in = ck["kern_mu"].to(dtype=torch.float32).view(m_in, -1)
+            ku_in = ck["kern_u"].to(dtype=torch.float32).view(1, m_in, EXPERT_OUT_DIM_ORDER3)
+
+            ka_full = torch.full((1, 1, M_KERN_ORDER3), -100.0, dtype=torch.float32)
+            kp_full = torch.ones((1, 1, M_KERN_ORDER3), dtype=torch.float32)
+            kpr = torch.zeros((M_KERN_ORDER3, KERN_RANK_ORDER3, KERN_STATE_DIM_ORDER3), dtype=torch.float32)
+            kmu = torch.zeros((M_KERN_ORDER3, KERN_STATE_DIM_ORDER3), dtype=torch.float32)
+            ku_full = torch.zeros((1, M_KERN_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32)
+
+            cm_k = min(m_in, M_KERN_ORDER3)
+            cd_k = min(KERN_STATE_DIM_ORDER3, kpr_in.shape[-1])
+            ka_full[:, :, :cm_k] = ka_in[:, :, :cm_k]
+            kp_full[:, :, :cm_k] = kp_in[:, :, :cm_k]
+            kpr[:cm_k, :, :cd_k] = kpr_in[:cm_k, :, :cd_k]
+            kmu[:cm_k, :cd_k] = kmu_in[:cm_k, :cd_k]
+            ku_full[:, :cm_k, :] = ku_in[:, :cm_k, :]
+
+            self.kern_alpha = ka_full.to(device=self.device)
+            self.kern_p = kp_full.to(device=self.device)
+            self.kern_bmu = torch.matmul(kpr, kmu.unsqueeze(-1)).squeeze(-1).view(1, 1, M_KERN_ORDER3, KERN_RANK_ORDER3).to(device=self.device)
+            self.kern_proj_flat = kpr.permute(2, 0, 1).reshape(1, KERN_STATE_DIM_ORDER3, M_KERN_ORDER3 * KERN_RANK_ORDER3).to(device=self.device)
+            self.kern_u = ku_full.to(device=self.device)
+            ksl_full = torch.zeros((M_KERN_ORDER3, KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32)
+            if "kern_slope" in ck and ck["kern_slope"].numel() == m_in * KERN_RANK_ORDER3 * EXPERT_OUT_DIM_ORDER3:
+                ksl_full[:cm_k] = ck["kern_slope"].to(dtype=torch.float32).view(m_in, KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3)[:cm_k]
+            self.kern_slope_flat = ksl_full.reshape(1, M_KERN_ORDER3 * KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3).to(device=self.device)
+            kvm_full = torch.zeros((1, 1, KERN_VOL_MODE_DIM_ORDER3), dtype=torch.float32, device=self.device)
+            if "kern_vol_mode" in ck and ck["kern_vol_mode"].numel() >= 2:
+                kv_in = ck["kern_vol_mode"].to(dtype=torch.float32, device=self.device).view(-1)
+                n_kv = min(KERN_VOL_MODE_DIM_ORDER3, int(kv_in.numel()))
+                kvm_full[0, 0, :n_kv] = kv_in[:n_kv]
+            self.kern_vol_mode = kvm_full
+        else:
+            self.kern_alpha = torch.full((1, 1, M_KERN_ORDER3), -100.0, dtype=torch.float32, device=self.device)
+            self.kern_p = torch.ones((1, 1, M_KERN_ORDER3), dtype=torch.float32, device=self.device)
+            self.kern_proj_flat = torch.zeros((1, KERN_STATE_DIM_ORDER3, M_KERN_ORDER3 * KERN_RANK_ORDER3), dtype=torch.float32, device=self.device)
+            self.kern_bmu = torch.zeros((1, 1, M_KERN_ORDER3, KERN_RANK_ORDER3), dtype=torch.float32, device=self.device)
+            self.kern_u = torch.zeros((1, M_KERN_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=self.device)
+            self.kern_slope_flat = torch.zeros((1, M_KERN_ORDER3 * KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=self.device)
+            self.kern_vol_mode = torch.zeros((1, 1, KERN_VOL_MODE_DIM_ORDER3), dtype=torch.float32, device=self.device)
+
+        # Внутреннее состояние (64D память + Liquid-вентили роутера и плана!)
         self.mem_h = torch.zeros((1, MEM_DIM_ORDER3), dtype=torch.float32, device=self.device)
         self.gate_state = torch.zeros((1, self.k_modes), dtype=torch.float32, device=self.device)
         self.strat_state = torch.zeros((1, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=self.device)
         self.api_tokens = float(LIVE_TOKEN_BUCKET_CAP)
         self.last_ts = time.time()
+        self._runtime_restored = False
+        self._last_state_save_ts = 0.0
         self.echelon_k01 = torch.linspace(0.0, 1.0, 12, dtype=torch.float32, device=self.device)
+
+    def maybe_restore_runtime_state(self, state_path: Optional[Path] = None) -> bool:
+        """Бесшовное восстановление 64D памяти mem_h с точным экспоненциальным затуханием на время рестарта (0с раскачки!)."""
+        if self._runtime_restored:
+            return False
+        self._runtime_restored = True
+        sp = state_path or (BASE_DIR / "data" / "logs" / ".order3_engine_state.pt")
+        if not sp.exists():
+            return False
+        try:
+            st = torch.load(sp, map_location=self.device, weights_only=False)
+            dt = max(0.0, time.time() - float(st.get("ts", 0.0)))
+            if dt > 7200.0:
+                return False
+            mh = st.get("mem_h")
+            if mh is not None and tuple(mh.shape) == (1, MEM_DIM_ORDER3):
+                # 8 банков по 8 ячеек с базовыми вентилями sigmoid([1.0, 3.8, 5.2, 6.6, 2.2, 4.5, 7.5, 8.9])
+                g_base = torch.sigmoid(torch.tensor([1.0, 3.8, 5.2, 6.6, 2.2, 4.5, 7.5, 8.9], dtype=torch.float32, device=self.device))
+                decay_64 = torch.pow(g_base, float(dt)).repeat_interleave(8).view(1, MEM_DIM_ORDER3)
+                self.mem_h.copy_(mh.to(device=self.device, dtype=torch.float32) * decay_64)
+            gs = st.get("gate_state")
+            if gs is not None and tuple(gs.shape) == (1, self.k_modes) and dt < 600.0:
+                self.gate_state.copy_(gs.to(device=self.device, dtype=torch.float32))
+            ss = st.get("strat_state")
+            if ss is not None and tuple(ss.shape) == (1, EXPERT_OUT_DIM_ORDER3) and dt < 600.0:
+                self.strat_state.copy_(ss.to(device=self.device, dtype=torch.float32))
+            return True
+        except Exception:
+            return False
+
+    def maybe_save_runtime_state(self, now_ts: float, interval_s: float = 15.0, state_path: Optional[Path] = None) -> None:
+        if now_ts - self._last_state_save_ts < interval_s:
+            return
+        self._last_state_save_ts = now_ts
+        sp = state_path or (BASE_DIR / "data" / "logs" / ".order3_engine_state.pt")
+        try:
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = sp.with_name(sp.name + f".tmp.{os.getpid()}")
+            torch.save(
+                {
+                    "ts": float(now_ts),
+                    "mem_h": self.mem_h.detach().cpu(),
+                    "gate_state": self.gate_state.detach().cpu(),
+                    "strat_state": self.strat_state.detach().cpu(),
+                },
+                tmp,
+            )
+            os.replace(tmp, sp)
+        except Exception:
+            pass
 
     def refill_tokens(self, now_ts: float) -> float:
         dt = max(0.0, min(10.0, now_ts - self.last_ts))
@@ -351,12 +467,24 @@ class Order3LiveInferenceEngine:
         """
         Полный шаг инференса Order-3 (L46/L48 100% паритет с fused_order3_clean_tick.py).
         """
-        # Тензоры
+        # Тензоры (поддерживает 128D или полный 240D = [zm_128, fk_96, l500_16])
         zm_in = torch.from_numpy(z_mkt_39d).to(device=self.device, dtype=torch.float32).view(1, -1)
+        if zm_in.shape[-1] >= MKT_DIM_ORDER3 + K_WHITE_ORDER3 + L500_LADDER_DIM_ORDER3:
+            fk96_1 = zm_in[:, MKT_DIM_ORDER3 : MKT_DIM_ORDER3 + K_WHITE_ORDER3]
+            l500_1 = zm_in[:, MKT_DIM_ORDER3 + K_WHITE_ORDER3 : MKT_DIM_ORDER3 + K_WHITE_ORDER3 + L500_LADDER_DIM_ORDER3]
+        else:
+            fk96_1 = torch.zeros((1, K_WHITE_ORDER3), dtype=torch.float32, device=self.device)
+            l500_1 = torch.zeros((1, L500_LADDER_DIM_ORDER3), dtype=torch.float32, device=self.device)
         if zm_in.shape[-1] < MKT_DIM_ORDER3:
             zm_in = torch.cat([zm_in, torch.zeros((1, MKT_DIM_ORDER3 - zm_in.shape[-1]), dtype=torch.float32, device=self.device)], dim=-1)
         zm = _scale_mkt_44d(zm_in[:, :MKT_DIM_ORDER3], torch.float32)
-        za = torch.from_numpy(z_ag_110d).to(device=self.device, dtype=torch.float32).view(1, AG_DIM_ORDER3)
+        za = torch.from_numpy(z_ag_110d).to(device=self.device, dtype=torch.float32).view(1, AG_DIM_ORDER3).clone()
+        kvm_vec = self.kern_vol_mode.view(-1)
+        is_l110 = bool(kvm_vec.numel() >= 8 and float(kvm_vec[2].item()) > 0.5)
+        is_l111 = bool(kvm_vec.numel() >= 8 and float(kvm_vec[2].item()) > 1.5)
+        if is_l110:
+            za[:, 5] = 0.0
+            za[:, 57] = 0.0
         za_norm = _normalize_agent_z110_per_block(za, torch.float32)
 
         # 1. 194D -> 384
@@ -422,10 +550,37 @@ class Order3LiveInferenceEngine:
         moe_act = F.silu(moe_up[:, :, :MOE_MLP_H_ORDER3]) * (2.0 * torch.sigmoid(moe_up[:, :, MOE_MLP_H_ORDER3:]))
         moe_mlp = torch.matmul(moe_act.permute(1, 0, 2), self.w_moe_dn).permute(1, 0, 2).float()
         moe_all = moe_lin + moe_mlp
-        strat_inst = (g_mode.unsqueeze(-1) * moe_all).sum(dim=1)  # [1, 60]
+        z_state_3d = torch.cat([zm.float(), self.mem_h.float(), acct_8d.float(), fk96_1.float()], dim=-1).unsqueeze(0)  # [1, 1, 296]
+        strat_inst_3d, g_mode_3d = _eval_simplex_kernel_moe_3d(
+            self.gate_state.unsqueeze(0),
+            moe_all.unsqueeze(0),
+            z_state_3d,
+            self.kern_alpha,
+            self.kern_p,
+            self.kern_proj_flat,
+            self.kern_bmu,
+            self.kern_u,
+            self.kern_slope_flat,
+            self.kern_vol_mode,
+        )
+        strat_inst = strat_inst_3d.squeeze(0)
+        g_mode = g_mode_3d.squeeze(0)
+        # Диагностическая телеметрия симплекс-ядер (не влияет на вычисления стратегии!):
+        kern_sum_w = float(max(0.0, 1.0 - float(g_mode.sum().item())))
+        kern_top_tag = ""
+        if float(self.kern_alpha.max().item()) > -50.0:
+            pj_1d = torch.bmm(z_state_3d.float(), self.kern_proj_flat.float()).view(M_KERN_ORDER3, KERN_RANK_ORDER3)
+            d2_1d = ((pj_1d - self.kern_bmu.view(M_KERN_ORDER3, KERN_RANK_ORDER3)) ** 2).sum(dim=-1)
+            act_m = self.kern_alpha.view(-1) > -50.0
+            if bool(act_m.any()):
+                ell_1d = self.kern_alpha.view(-1) - 0.5 * torch.pow(d2_1d + 1e-8, torch.clamp(self.kern_p.view(-1), 0.25, 6.0))
+                ell_masked = torch.where(act_m, ell_1d, torch.full_like(ell_1d, -100.0))
+                k_best = int(torch.argmax(ell_masked).item())
+                d2_best = float(d2_1d[k_best].item())
+                kern_top_tag = f"K#{k_best}={kern_sum_w:.0%}(d²={d2_best:.1f})"
         phi_16 = _extract_resonant_phi_16d(self.mem_h.unsqueeze(0), zm.unsqueeze(0), acct_8d[:, 1:2])  # [1, 1, 16]
         strat_inst = strat_inst + _apply_resonant_bank_3d(
-            phi_16, self.res_amp, self.res_center, self.res_q, self.res_du, strat_inst[:, 0:1].unsqueeze(0), self.res_p
+            phi_16, self.res_amp, self.res_center, self.res_q, self.res_du, strat_inst[:, 0:1].unsqueeze(0), self.res_p, self.res_phi_mean, self.res_phi_proj
         ).squeeze(0)
         alpha_bid = torch.sigmoid(strat_inst[:, 50:51])
         alpha_ask = torch.sigmoid(strat_inst[:, 51:52])
@@ -433,7 +588,11 @@ class Order3LiveInferenceEngine:
         ask_blend = (1.0 - alpha_ask) * self.strat_state + alpha_ask * strat_inst
         strat_merged = torch.cat(
             [
-                bid_blend[:, 0:13], ask_blend[:, 13:25], strat_inst[:, 25:26],
+                bid_blend[:, 0:13],
+                ask_blend[:, 13:20],
+                (strat_inst[:, 20:24] if is_l110 else ask_blend[:, 20:24]),
+                ask_blend[:, 24:25],
+                strat_inst[:, 25:26],
                 bid_blend[:, 26:35], ask_blend[:, 35:36], strat_inst[:, 36:37],
                 bid_blend[:, 37:41], ask_blend[:, 41:44], bid_blend[:, 44:45],
                 ask_blend[:, 45:47], bid_blend[:, 47:48], strat_inst[:, 48:49],
@@ -483,6 +642,20 @@ class Order3LiveInferenceEngine:
         micro_step_in = min(spread_room, 2.0 * tick_sz) * eff_micro_s
         eff_inside_k = torch.clamp(inside_b + ech0_m * micro_step_in, max=spread_room)
         raw_t_bid = (b1 + eff_inside_k - eff_retreat_k) - span_b_usd * curve_b
+
+        vol_q_w_f = float(torch.clamp(self.kern_vol_mode.view(-1)[0], 0.0, 1.0).item())
+        has_l500_f = 1.0 if float(l500_1[0, 6].item()) > 1.0 else 0.0
+        eff_vq_f = vol_q_w_f * has_l500_f
+        if eff_vq_f > 0.0:
+            sell_1h_f = max(500.0, float(l500_1[0, 14].item()))
+            s38_f = float(torch.sigmoid(strat_raw[38]).item())
+            s39_f = float(torch.sigmoid(strat_raw[39]).item())
+            v_front_f = sell_1h_f * (0.12 * s38_f * s38_f) * (1.0 - sniper_front)
+            v_span_f = sell_1h_f * (0.004 + 0.30 * s39_f)
+            v_targ_12 = v_front_f * (1.0 - ech0_m * eff_micro_s) + v_span_f * curve_b
+            drop_vol_12 = _l500_vol_to_drop_pct_bid(l500_1[:, 0:7], v_targ_12.unsqueeze(0), 1, 1, 12).squeeze(0)
+            vol_t_bid = (b1 + eff_inside_k) * (1.0 - drop_vol_12)
+            raw_t_bid = (1.0 - eff_vq_f) * raw_t_bid + eff_vq_f * vol_t_bid
         # T0.6: Якорь рециклинга [56] — потолок откупа ниже last_sell_px (1-в-1 с fused_order3_clean_tick.py):
         s_age_f = max(0.0, float(last_sell_age_s))
         if float(last_sell_px) > 1e-4 and s_age_f < 3600.0:
@@ -526,13 +699,87 @@ class Order3LiveInferenceEngine:
         min_maker_ask = b1 + tick_sz
         curve_a = torch.pow(self.echelon_k01, gamma_a)
         raw_t_ask = anchor_base_a_k + span_a_usd * curve_a
+        if eff_vq_f > 0.0:
+            buy_1h_f = max(300.0, float(l500_1[0, 15].item()))
+            v_span_a_f = buy_1h_f * (0.004 + 0.30 * float(torch.sigmoid(strat_raw[39] + 0.5 * z42_t + strat_raw[45]).item()))
+            rise_vol_12 = _l500_vol_to_rise_pct_ask(l500_1[:, 7:12], (v_span_a_f * curve_a).unsqueeze(0), 1, 1, 12).squeeze(0)
+            vol_t_ask = anchor_base_a_k * (1.0 + rise_vol_12)
+            raw_t_ask = (1.0 - eff_vq_f) * raw_t_ask + eff_vq_f * vol_t_ask
         t_ask_px = torch.maximum(torch.full_like(raw_t_ask, min_maker_ask), torch.round(raw_t_ask / tick_sz) * tick_sz)
 
         tot_bud_eff = max(budget, cash + pos_qty * b1)
+        ask_act_frac_f = 1.0
+        p_star_f = 0.5 * (b1 + a1)
+        if is_l110:
+            b1_t = torch.tensor([b1], dtype=torch.float32, device=self.device)
+            a1_t = torch.tensor([a1], dtype=torch.float32, device=self.device)
+            mid_t = 0.5 * (b1_t + a1_t)
+            pos_t = torch.tensor([float(pos_qty)], dtype=torch.float32, device=self.device)
+            bud_t = torch.clamp(torch.maximum(torch.tensor([float(budget)], dtype=torch.float32, device=self.device), torch.tensor([float(cash)], dtype=torch.float32, device=self.device) + pos_t * b1_t), min=25.0)
+            p_star_t = mid_t * (1.0 + 0.04 * torch.tanh(strat_raw[20:21]))
+            p_star_f = float(p_star_t.item())
+            w_pct_t = 0.0030 + 0.0570 * torch.sigmoid(strat_raw[21:22])
+            drift_t = torch.tanh(strat_raw[22:23])
+            conf_t = torch.sigmoid(strat_raw[23:24] + 1.1)
+            kap_fl_t = 0.05 + 0.95 * torch.sigmoid(kvm_vec[3:4])
+            kap_bk_t = 0.05 + 0.95 * torch.sigmoid(kvm_vec[4:5])
+            sk_gain_t = 0.15 + 1.35 * torch.sigmoid(kvm_vec[5:6])
+            dq_gain_t = 0.10 + 0.38 * torch.sigmoid(kvm_vec[6:7])
+            min_hsp_t = 2.2 * maker_fee + 0.0080 * torch.sigmoid(kvm_vec[7:8])
+            s1h_t = torch.clamp(l500_1[:, 14].float(), min=500.0)
+            b1h_t = torch.clamp(l500_1[:, 15].float(), min=300.0)
+            fl1h_t = torch.minimum(s1h_t, b1h_t)
+            dep_b_t = _l500_drop_pct_to_vol_bid(l500_1[:, 0:7], w_pct_t.unsqueeze(1), 1, 1, 1).squeeze(1)
+            dep_a_t = _l500_rise_pct_to_vol_ask(l500_1[:, 7:12], w_pct_t.unsqueeze(1), 1, 1, 1).squeeze(1)
+            dep_w_t = torch.clamp(torch.minimum(dep_b_t, dep_a_t), min=200.0) if has_l500_f > 0.5 else fl1h_t
+            a_cap_t = torch.clamp((mid_t * torch.minimum(kap_fl_t * fl1h_t, kap_bk_t * dep_w_t)) / bud_t, 0.0, 1.0) * conf_t
+            if is_l111:
+                dep_4b_t = torch.clamp(l500_1[:, 5].float(), min=300.0)
+                dep_3a_t = torch.clamp(l500_1[:, 10].float(), min=300.0)
+                sdep_t = 0.5 * (dep_4b_t + dep_3a_t) if has_l500_f > 0.5 else fl1h_t
+                kfl_111 = 0.05 + 1.45 * torch.sigmoid(kvm_vec[3:4])
+                kbk_111 = 0.10 + 1.90 * torch.sigmoid(kvm_vec[4:5])
+                a_cap_t = torch.clamp((mid_t * torch.minimum(kfl_111 * fl1h_t, kbk_111 * torch.maximum(sdep_t, 0.25 * fl1h_t))) / bud_t, 0.0, 1.0) * conf_t
+                min_hsp_t = 1.25 * maker_fee + 0.0115 * torch.sigmoid(kvm_vec[7:8])
+                dq_gain_t = 0.15 + 1.15 * torch.sigmoid(kvm_vec[6:7])
+            inv_targ_t = torch.clamp(0.50 + dq_gain_t * drift_t, 0.04, 0.96) if is_l111 else torch.clamp(0.50 + dq_gain_t * drift_t, 0.10, 0.90)
+            exp_bid_t = a_cap_t * torch.sigmoid(strat_raw[0:1]) * pod_cap_mult
+            if is_l111:
+                exp_bid_t = torch.minimum(exp_bid_t, inv_targ_t)
+            exp_bid_frac = float(exp_bid_t.item())
+            renorm_blend = 1.0 if is_l111 else 0.0
+            ech_log_t = torch.log(self.echelon_k01 + 0.12).unsqueeze(0)
+            msh_b_t = (0.12 + 0.18 * torch.sigmoid(strat_raw[44:45])).unsqueeze(0)
+            msh_a_t = (0.12 + 0.18 * torch.sigmoid(strat_raw[44:45] + 0.25)).unsqueeze(0)
+            pi_b_t = _fanned_slot_softmax((1.6 * torch.tanh(strat_raw[1:2])).unsqueeze(0) * ech_log_t, tau_b_t.unsqueeze(0), msh_b_t, floor=0.015).squeeze(0)
+            pi_a_t = _fanned_slot_softmax((1.6 * torch.tanh(strat_raw[13:14])).unsqueeze(0) * ech_log_t, tau_a_t.unsqueeze(0), msh_a_t, floor=0.015).squeeze(0)
+            q_inv_t = torch.clamp((pos_t * mid_t) / bud_t, 0.0, 1.2)
+            inv_err_t = q_inv_t - inv_targ_t
+            sk_sh_t = sk_gain_t * w_pct_t * inv_err_t
+            fr_b_t = p_star_t * (1.0 - min_hsp_t - torch.clamp(sk_sh_t, min=0.0))
+            fr_a_t = p_star_t * (1.0 + min_hsp_t + torch.clamp(-sk_sh_t, min=0.0) + 0.50 * w_pct_t * torch.clamp(drift_t, min=0.0))
+            sp_b_t = w_pct_t * (1.0 + 0.50 * torch.clamp(inv_err_t, min=0.0))
+            sp_a_t = w_pct_t * (1.0 + 0.50 * torch.clamp(-inv_err_t, min=0.0) + 0.50 * torch.clamp(drift_t, min=0.0))
+            dr_12 = (1.0 - eff_vq_f) * (sp_b_t * curve_b) + eff_vq_f * _l500_vol_to_drop_pct_bid(l500_1[:, 0:7], (torch.clamp(dep_b_t, min=100.0) * (sp_b_t / torch.clamp(w_pct_t, min=1e-4)) * curve_b).unsqueeze(0), 1, 1, 12).squeeze(0)
+            rs_12 = (1.0 - eff_vq_f) * (sp_a_t * curve_a) + eff_vq_f * _l500_vol_to_rise_pct_ask(l500_1[:, 7:12], (torch.clamp(dep_a_t, min=100.0) * (sp_a_t / torch.clamp(w_pct_t, min=1e-4)) * curve_a).unsqueeze(0), 1, 1, 12).squeeze(0)
+            t_bid_px = torch.clamp(torch.round(torch.clamp(fr_b_t * (1.0 - dr_12), max=max_maker_bid) / tick_sz) * tick_sz, min=tick_sz)
+            t_ask_px = torch.maximum(torch.full_like(rs_12, min_maker_ask), torch.round((fr_a_t * (1.0 + rs_12)) / tick_sz) * tick_sz)
+            ask_act_t = torch.clamp(1.0 - 0.65 * torch.clamp(drift_t, min=0.0) * conf_t, 0.20, 1.0)
+            ask_act_frac_f = float(ask_act_t.item())
+            if is_l111:
+                ech_idx_1d = torch.round(self.echelon_k01 * 11.0)
+                tpool_b_t = torch.clamp(bud_t * 0.996 * exp_bid_t - pos_t * b1_t, min=0.0)
+                kb_t = torch.clamp(torch.floor(tpool_b_t / 18.0), min=1.0, max=12.0)
+                pib_m = torch.where(ech_idx_1d < kb_t, pi_b_t, torch.zeros_like(pi_b_t))
+                pi_b_t = pib_m / torch.clamp(pib_m.sum(), min=1e-6)
+                ka_t = torch.clamp(torch.floor((pos_t * ask_act_t * a1_t) / 18.0), min=1.0, max=12.0)
+                pia_m = torch.where(ech_idx_1d < ka_t, pi_a_t, torch.zeros_like(pi_a_t))
+                pi_a_t = pia_m / torch.clamp(pia_m.sum(), min=1e-6)
+
         target_bid_pool_usd = max(0.0, tot_bud_eff * 0.996 * exp_bid_frac - pos_qty * b1)
         q_target_b = (target_bid_pool_usd * pi_b_t) / (t_bid_px * (1.0 + maker_fee))
         q_target_b = torch.where((q_target_b >= 2.0) & ((q_target_b * t_bid_px) >= 12.0), torch.floor(q_target_b * 10000.0) / 10000.0, torch.zeros_like(q_target_b))
-        q_target_a = torch.where(torch.full_like(pi_a_t, pos_qty >= 2.0, dtype=torch.bool), torch.floor((pos_qty * pi_a_t) * 10000.0) / 10000.0, torch.zeros_like(pi_a_t))
+        q_target_a = torch.where(torch.full_like(pi_a_t, pos_qty >= 2.0, dtype=torch.bool), torch.floor((pos_qty * ask_act_frac_f * pi_a_t) * 10000.0) / 10000.0, torch.zeros_like(pi_a_t))
         q_target_a = torch.where(q_target_a >= 2.0, q_target_a, torch.zeros_like(q_target_a))
 
         # 4. Модально-контекстный Послотовый Нейро-Регулятор (26D -> 48 -> 2D)
@@ -619,9 +866,14 @@ class Order3LiveInferenceEngine:
             + 0.35 * (zm[:, 61:62] + zm[:, 62:63])
             + 0.25 * (zm[:, 72:73] + zm[:, 74:75])
         ).squeeze(0)
-        slot_edge_b = torch.clamp((((a1 - t_bid_px) / torch.clamp(t_bid_px, min=tick_sz)) - 2.0 * maker_fee) * 40.0, -2.0, 3.0)
+        if is_l110:
+            slot_edge_b = torch.clamp((((p_star_t - t_bid_px) / torch.clamp(p_star_t, min=tick_sz)) - 2.0 * maker_fee) * 40.0, -2.0, 3.0)
+        else:
+            slot_edge_b = torch.clamp((((a1 - t_bid_px) / torch.clamp(t_bid_px, min=tick_sz)) - 2.0 * maker_fee) * 40.0, -2.0, 3.0)
         slot_exec_b = (0.50 * zm[:, 48:49].squeeze(0) + 0.25 * zm[:, 82:83].squeeze(0) + 0.25 * zm[:, 83:84].squeeze(0) + 0.55 * o1_slot_imp).expand(12)
-        if pos_qty >= 2.0 and trader_entry > 1e-4:
+        if is_l110:
+            slot_edge_a = torch.clamp((((t_ask_px - p_star_t) / torch.clamp(p_star_t, min=tick_sz)) - 2.0 * maker_fee) * 40.0, -2.5, 3.0) if pos_qty >= 2.0 else torch.zeros_like(t_ask_px)
+        elif pos_qty >= 2.0 and trader_entry > 1e-4:
             slot_edge_a = torch.clamp((((t_ask_px - float(trader_entry)) / max(tick_sz, float(trader_entry))) - 2.0 * maker_fee) * 40.0, -2.5, 3.0)
         else:
             slot_edge_a = torch.zeros_like(t_ask_px)
@@ -642,6 +894,12 @@ class Order3LiveInferenceEngine:
             bq10_t = torch.as_tensor(bq_10, dtype=torch.float32, device=self.device).view(10)
             diff_b = torch.abs(bp10_t.unsqueeze(0) - t_bid_px.unsqueeze(1)) < (0.45 * tick_sz)
             t_vis_bq = torch.where(diff_b, bq10_t.unsqueeze(0), torch.zeros_like(bq10_t.unsqueeze(0))).sum(dim=1)
+            if eff_vq_f > 0.01:
+                b10_fl = bp10_t[9]
+                deep_m = t_bid_px < (b10_fl - 0.5 * tick_sz)
+                drop_b1 = torch.clamp((b1 - t_bid_px) / max(tick_sz, float(b1)), 0.0, 0.10)
+                l500_ah = 0.50 * _l500_drop_pct_to_vol_bid(l500_1[:, 0:7], drop_b1.unsqueeze(0), 1, 1, 12).squeeze(0)
+                t_vis_bq = torch.where(deep_m, torch.maximum(t_vis_bq, l500_ah), t_vis_bq)
         else:
             t_vis_bq = torch.zeros_like(t_bid_px)
         if ap_10 is not None and aq_10 is not None:
@@ -700,17 +958,47 @@ class Order3LiveInferenceEngine:
         # T0.4: Эндогенный гистерезис перестановки глубоких заявок [57] (1-в-1 с fused_order3_clean_tick.py):
         hyst_band = 0.0080 * float(torch.sigmoid(strat_raw[57]).item())
         abs_drift_b = torch.abs(t_bid_px - cur_b_px) / max(tick_sz, float(b1))
-        deep_rest_b = (had_b_pre & (cur_b_px < float(b1) * 0.992) & (hyst_band > 2e-5)).float()
-        hyst_damp_b = 8.0 * torch.sigmoid((hyst_band - abs_drift_b) * 1200.0) * deep_rest_b
+        if is_l110:
+            ech_hyst_1d = 0.40 + 1.20 * self.echelon_k01
+            eff_hb_1d = (0.0015 + hyst_band) * ech_hyst_1d
+            hyst_damp_b = 8.0 * torch.sigmoid((eff_hb_1d - abs_drift_b) * 1200.0) * had_b_pre.float()
+            abs_drift_a = torch.abs(t_ask_px - cur_a_px) / max(tick_sz, float(a1))
+            hyst_damp_a = 8.0 * torch.sigmoid((eff_hb_1d - abs_drift_a) * 1200.0) * had_a_pre.float()
+        else:
+            deep_rest_b = (had_b_pre & (cur_b_px < float(b1) * 0.992) & (hyst_band > 2e-5)).float()
+            hyst_damp_b = 8.0 * torch.sigmoid((hyst_band - abs_drift_b) * 1200.0) * deep_rest_b
+            hyst_damp_a = torch.zeros_like(cur_a_qty)
         rb_cnl_adj = rb_out[:, 1] - hyst_damp_b
-
-        g_plc_b = (rb_out[:, 0] > 0.0).cpu().numpy()
+        ra_cnl_adj = ra_out[:, 1] - hyst_damp_a
+        if is_l111:
+            hb111_b = 0.0020 + 0.0220 * float(torch.sigmoid(strat_raw[57]).item())
+            hb111_1d = hb111_b * (0.45 + 1.35 * self.echelon_k01)
+            cur_b_usd_1d = float((cur_b_qty * cur_b_px).sum().item())
+            veto_evac_1d = (cur_b_usd_1d > (target_bid_pool_usd * 1.30 + 24.0)) | (q_target_b < 0.5)
+            rb_cnl_adj = torch.where(
+                had_b_pre,
+                torch.maximum((abs_drift_b - hb111_1d) * 100.0, torch.where(veto_evac_1d, 6.0 * (0.20 + self.echelon_k01), torch.full_like(cur_b_qty, -5.0))),
+                torch.full_like(cur_b_qty, -5.0),
+            )
+            deact_a_1d = (q_target_a < 0.5) | ((cur_a_qty < 0.42 * q_target_a) & (a_age_s > 0.35))
+            ra_cnl_adj = torch.where(
+                had_a_pre,
+                torch.maximum((abs_drift_a - hb111_1d) * 100.0, torch.where(deact_a_1d, torch.full_like(cur_a_qty, 4.0), torch.full_like(cur_a_qty, -5.0))),
+                torch.full_like(cur_a_qty, -5.0),
+            )
+            g_plc_b = (q_target_b >= 2.0).cpu().numpy()
+            g_plc_a = (q_target_a >= 2.0).cpu().numpy()
+        else:
+            g_plc_b = (rb_out[:, 0] > 0.0).cpu().numpy()
+            g_plc_a = (ra_out[:, 0] > 0.0).cpu().numpy()
         g_cnl_b = (rb_cnl_adj > 0.0).cpu().numpy()
-        g_plc_a = (ra_out[:, 0] > 0.0).cpu().numpy()
-        g_cnl_a = (ra_out[:, 1] > 0.0).cpu().numpy()
+        g_cnl_a = (ra_cnl_adj > 0.0).cpu().numpy()
 
         return {
             "exp_bid_frac": exp_bid_frac,
+            "ask_act_frac": ask_act_frac_f,
+            "p_star": p_star_f,
+            "is_l111": is_l111,
             "renorm_blend": renorm_blend,
             "u_taker": u_taker,
             "u_taker_buy": u_taker_buy,
@@ -727,10 +1015,11 @@ class Order3LiveInferenceEngine:
             "g_plc_a": g_plc_a,
             "g_cnl_a": g_cnl_a,
             "cnl_logit_b": rb_cnl_adj.cpu().numpy(),
-            "cnl_logit_a": ra_out[:, 1].cpu().numpy(),
+            "cnl_logit_a": ra_cnl_adj.cpu().numpy(),
             "t_vis_bq": t_vis_bq.cpu().numpy(),
             "t_vis_aq": t_vis_aq.cpu().numpy(),
             "g_mode": g_mode.squeeze(0).cpu().numpy(),
+            "kern_top_tag": kern_top_tag,
             "api_tokens": self.api_tokens,
         }
 
@@ -1000,7 +1289,7 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
         z[20] = np.sign(bo_basis) * np.sqrt(np.abs(bo_basis))
         z[21] = float(getattr(trader, "last_bo_ret_30s", 0.0))
 
-    # 3. Strategic Multi-Horizon Signals (12D — 100% формульный паритет с build_hybrid_market_obs_40d.py)
+    # 3. Strategic Multi-Horizon Signals (12D — 100% формульный паритет с build_l100_market_obs_128d.py)
     z[22] = float(getattr(trader, "last_ret_5s", 0.0))
     z[23] = float(getattr(trader, "last_ret_15s", 0.0))
     z[24] = float(getattr(trader, "last_ret_30s", 0.0))
@@ -1236,8 +1525,8 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
             z[95] = float(np.clip((b120 - s120) / (b120 + s120 + 1000.0), -1.0, 1.0))
 
     if MKT_DIM_ORDER3 >= 112:
-        now_v8 = time.time()
-        rt_dir = BASE_DIR / "data" / "realtime"
+        now_v8 = float(getattr(trader, "now_ts_override", None) or time.time())
+        rt_dir = Path(getattr(trader, "rt_dir_override", None) or (BASE_DIR / "data" / "realtime"))
 
         def _tail_csv_last(fp: Path, n_bytes: int = 8192) -> list[str]:
             if not fp.exists():
@@ -1270,24 +1559,72 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
         ob_hist = _LIVE_WF_CACHE.setdefault("ob_mid_hist_60s", [])
         bm_hist = _LIVE_WF_CACHE.setdefault("bm_mid_hist_960s", [])
 
-        gt_lines = _tail_csv_last(rt_dir / "prlusdt_gate" / "depth_gate.csv", 6144)
+        if not gt_hist:
+            for gl in _tail_csv_last(rt_dir / "prlusdt_gate" / "depth_gate.csv", 65536):
+                gps = gl.split(",")
+                if len(gps) >= 103:
+                    tg = _parse_ts_any(gps[0])
+                    if 0.0 <= (now_v8 - tg) <= 65.0:
+                        try:
+                            gb1_w, ga1_w = float(gps[1]), float(gps[101])
+                            if gb1_w > 0 and ga1_w > 0:
+                                gt_hist.append((tg, 0.5 * (gb1_w + ga1_w)))
+                        except Exception:
+                            pass
+        if not ob_hist:
+            for ol in _tail_csv_last(rt_dir / "prlusdt_ourbit" / "depth_ourbit.csv", 65536):
+                ops = ol.split(",")
+                if len(ops) >= 103:
+                    to = _parse_ts_any(ops[0])
+                    if 0.0 <= (now_v8 - to) <= 65.0:
+                        try:
+                            ob1_w, oa1_w = float(ops[1]), float(ops[101])
+                            if ob1_w > 0 and oa1_w > 0:
+                                ob_hist.append((to, 0.5 * (ob1_w + oa1_w)))
+                        except Exception:
+                            pass
+        if not bm_hist:
+            for bl in _tail_csv_last(rt_dir / "macro_binance" / "binance_macro.csv", 131072):
+                bps = bl.split(",")
+                if len(bps) >= 8:
+                    tb = _parse_ts_any(bps[0])
+                    if 0.0 <= (now_v8 - tb) <= 920.0:
+                        try:
+                            bv_w, nv_w = float(bps[3]), float(bps[7])
+                            if bv_w > 1.0 and nv_w > 1e-3:
+                                bm_hist.append((tb, bv_w, nv_w))
+                        except Exception:
+                            pass
+
         gt_mid_v, gt_imb5_v, gt_ok = 0.0, 0.0, False
-        if gt_lines:
-            ps = gt_lines[-1].split(",")
-            if len(ps) >= 121:
-                t_gt = _parse_ts_any(ps[0])
-                if (now_v8 - t_gt) <= 30.0:
-                    try:
-                        gb1, ga1 = float(ps[1]), float(ps[101])
-                        if gb1 > 0 and ga1 > 0:
-                            gt_mid_v = 0.5 * (gb1 + ga1)
-                            gbq5 = sum(float(ps[2 * i] or 0.0) for i in range(1, 6))
-                            gaq5 = sum(float(ps[100 + 2 * i] or 0.0) for i in range(1, 6))
-                            gt_imb5_v = float(np.clip((gbq5 - gaq5) / (gbq5 + gaq5 + 50.0), -1.0, 1.0))
-                            gt_ok = True
-                            gt_hist.append((now_v8, gt_mid_v))
-                    except Exception:
-                        pass
+        try:
+            from _tools.shm_bbo_bus import read_shm_bbo
+            gt_shm = read_shm_bbo("gate", max_age_s=3.5)
+        except Exception:
+            gt_shm = None
+        if gt_shm is not None:
+            gt_mid_v = 0.5 * (gt_shm["b1"] + gt_shm["a1"])
+            gt_imb5_v = float(np.clip((gt_shm["bq5"] - gt_shm["aq5"]) / (gt_shm["bq5"] + gt_shm["aq5"] + 50.0), -1.0, 1.0))
+            gt_ok = True
+            gt_hist.append((now_v8, gt_mid_v))
+        else:
+            gt_lines = _tail_csv_last(rt_dir / "prlusdt_gate" / "depth_gate.csv", 6144)
+            if gt_lines:
+                ps = gt_lines[-1].split(",")
+                if len(ps) >= 121:
+                    t_gt = _parse_ts_any(ps[0])
+                    if (now_v8 - t_gt) <= 30.0:
+                        try:
+                            gb1, ga1 = float(ps[1]), float(ps[101])
+                            if gb1 > 0 and ga1 > 0:
+                                gt_mid_v = 0.5 * (gb1 + ga1)
+                                gbq5 = sum(float(ps[2 * i] or 0.0) for i in range(1, 6))
+                                gaq5 = sum(float(ps[100 + 2 * i] or 0.0) for i in range(1, 6))
+                                gt_imb5_v = float(np.clip((gbq5 - gaq5) / (gbq5 + gaq5 + 50.0), -1.0, 1.0))
+                                gt_ok = True
+                                gt_hist.append((now_v8, gt_mid_v))
+                        except Exception:
+                            pass
         gt_hist[:] = [x for x in gt_hist if (now_v8 - x[0]) <= 65.0]
         if gt_ok and gt_hist:
             gt_p15 = next((x[1] for x in reversed(gt_hist) if (now_v8 - x[0]) >= 14.5), gt_hist[0][1])
@@ -1295,21 +1632,31 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
             z[97] = gt_imb5_v
             z[58] = float(math.tanh(((gt_mid_v - st_mid) / st_mid) * 50.0))
 
-        ob_lines = _tail_csv_last(rt_dir / "prlusdt_ourbit" / "depth_ourbit.csv", 6144)
         ob_mid_v, ob_ok = 0.0, False
-        if ob_lines:
-            ps = ob_lines[-1].split(",")
-            if len(ps) >= 103:
-                t_ob = _parse_ts_any(ps[0])
-                if (now_v8 - t_ob) <= 30.0:
-                    try:
-                        ob1, oa1 = float(ps[1]), float(ps[101])
-                        if ob1 > 0 and oa1 > 0:
-                            ob_mid_v = 0.5 * (ob1 + oa1)
-                            ob_ok = True
-                            ob_hist.append((now_v8, ob_mid_v))
-                    except Exception:
-                        pass
+        try:
+            from _tools.shm_bbo_bus import read_shm_bbo
+            ob_shm = read_shm_bbo("ourbit", max_age_s=3.5)
+        except Exception:
+            ob_shm = None
+        if ob_shm is not None:
+            ob_mid_v = 0.5 * (ob_shm["b1"] + ob_shm["a1"])
+            ob_ok = True
+            ob_hist.append((now_v8, ob_mid_v))
+        else:
+            ob_lines = _tail_csv_last(rt_dir / "prlusdt_ourbit" / "depth_ourbit.csv", 6144)
+            if ob_lines:
+                ps = ob_lines[-1].split(",")
+                if len(ps) >= 103:
+                    t_ob = _parse_ts_any(ps[0])
+                    if (now_v8 - t_ob) <= 30.0:
+                        try:
+                            ob1, oa1 = float(ps[1]), float(ps[101])
+                            if ob1 > 0 and oa1 > 0:
+                                ob_mid_v = 0.5 * (ob1 + oa1)
+                                ob_ok = True
+                                ob_hist.append((now_v8, ob_mid_v))
+                        except Exception:
+                            pass
         ob_hist[:] = [x for x in ob_hist if (now_v8 - x[0]) <= 65.0]
         if ob_ok and ob_hist:
             ob_p15 = next((x[1] for x in reversed(ob_hist) if (now_v8 - x[0]) >= 14.5), ob_hist[0][1])
@@ -1389,7 +1736,487 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
                 except Exception:
                     pass
 
-    return z
+    if MKT_DIM_ORDER3 >= 128:
+        l98_ext16 = _eval_l98_stationary_16d_live(trader, b1, a1)
+        if l98_ext16 is not None and len(l98_ext16) == 16:
+            z[112:128] = l98_ext16
+        else:
+            # Мягкий нейтральный фолбэк из текущих стационарных каналов при прогреве на 1-м тике:
+            z[112] = z[36]
+            z[113] = z[72]
+            z[114] = z[73]
+            z[115] = z[75]
+            z[116] = z[55]
+            z[117] = 0.55
+            z[118:122] = z[60:64]
+            z[122] = z[64]
+            z[123] = z[65]
+            z[124] = float(np.clip(z[46] - z[33], -1.0, 1.0))
+            z[125] = z[45]
+            z[126] = z[83]
+            z[127] = float(max(z[31], z[79], z[80]))
+
+    return _append_l103_full_knowledge_and_l500_live(z, trader, b1, a1)
+
+
+_L103_WHITE_CACHE: Dict[str, Any] = {"ready": False, "ema_ts": 0.0, "sell_1h": 30000.0, "buy_1h": 15000.0, "tot_24h": 1400000.0, "last_warn_ts": 0.0}
+
+
+def _tail_csv_last(fp: Path, n_bytes: int = 8192) -> list[str]:
+    if not fp.exists():
+        return []
+    try:
+        sz = fp.stat().st_size
+        with open(fp, "rb") as rf:
+            if sz > n_bytes:
+                rf.seek(sz - n_bytes)
+                lines = rf.read().decode("utf-8", errors="ignore").splitlines()[1:]
+            else:
+                lines = rf.read().decode("utf-8", errors="ignore").splitlines()
+        return [x for x in lines if x and not x.startswith("timestamp") and not x.startswith("id,")]
+    except Exception:
+        return []
+
+
+def _parse_l500_223_line(ps: list[str], fallback_b1: float) -> dict[str, float]:
+    def _f(idx: int, dflt: float = 0.0) -> float:
+        if idx < len(ps) and ps[idx]:
+            try:
+                v = float(ps[idx])
+                return v if math.isfinite(v) and v >= 0.0 else dflt
+            except Exception:
+                return dflt
+        return dflt
+
+    b1_v = _f(1, fallback_b1) or fallback_b1
+    a1_v = max(b1_v, _f(101, b1_v))
+    return {
+        "bid_1_price": b1_v,
+        "ask_1_price": a1_v,
+        "deep_bid_vol": _f(201),
+        "deep_ask_vol": _f(202),
+        "max_bid_wall_price": _f(203),
+        "max_bid_wall_qty": _f(204),
+        "max_ask_wall_price": _f(205),
+        "max_ask_wall_qty": _f(206),
+        "cum_bid_05pct": _f(207),
+        "cum_bid_1pct": _f(208),
+        "cum_bid_2pct": _f(209),
+        "cum_bid_3pct": _f(210),
+        "cum_bid_4pct": _f(211),
+        "cum_bid_6pct": _f(212),
+        "cum_bid_10pct": _f(213),
+        "cum_ask_05pct": _f(214),
+        "cum_ask_1pct": _f(215),
+        "cum_ask_2pct": _f(216),
+        "cum_ask_3pct": _f(217),
+        "cum_ask_5pct": _f(218),
+        "work_bid_wall_price": _f(219),
+        "work_bid_wall_qty": _f(220),
+        "work_ask_wall_price": _f(221),
+        "work_ask_wall_qty": _f(222),
+    }
+
+
+def _append_l103_full_knowledge_and_l500_live(z_128: np.ndarray, trader, b1: float, a1: float) -> np.ndarray:
+    """Дополняет 128D вектор до 240D = [z_128, fk_96 (Rank-Gauss + ZCA-96D), l500_safetrade_16d]."""
+    w_pt = BASE_DIR / "models/prl/l103_whitener_live.pt"
+    if not w_pt.exists():
+        return z_128
+    try:
+        mtime = w_pt.stat().st_mtime
+        if not _L103_WHITE_CACHE.get("ready") or _L103_WHITE_CACHE.get("mtime") != mtime:
+            from collections import deque
+            from scipy.special import ndtri
+            w_ck = torch.load(w_pt, map_location="cpu", weights_only=False)
+            q_grid = w_ck["q_grid"].float().numpy()
+            knots = w_ck["live_knots"].float().numpy()
+            sparse = w_ck["live_sparse"].float().numpy()
+            z_grid = ndtri(q_grid).astype(np.float32)
+            # Предрасчёт монотонных уникальных узлов для субмиллисекундного 1-тикового инференса:
+            tables = []
+            for j in range(knots.shape[0]):
+                kj = knots[j]
+                if float(kj[-1] - kj[0]) < 1e-12:
+                    tables.append(None)
+                else:
+                    uv, inv = np.unique(kj, return_inverse=True)
+                    if len(uv) <= 1:
+                        tables.append(None)
+                    else:
+                        mz = np.zeros(len(uv), dtype=np.float64)
+                        cz = np.zeros(len(uv), dtype=np.float64)
+                        np.add.at(mz, inv, z_grid)
+                        np.add.at(cz, inv, 1.0)
+                        tables.append((uv.astype(np.float32), (mz / np.maximum(cz, 1.0)).astype(np.float32), float(sparse[j])))
+            ema_st = dict(w_ck.get("live_ema_state", {}) or {})
+            _L103_WHITE_CACHE.update(
+                {
+                    "ready": True,
+                    "mtime": mtime,
+                    "stat_cols": list(w_ck["stat_425_cols"]),
+                    "tables": tables,
+                    "mu_zca": w_ck["mu_zca"].float().numpy(),
+                    "W_white": w_ck["W_white"].float().numpy(),
+                    "ema_sec": int(ema_st.get("ts", 0)),
+                    "sell_1h": float(ema_st.get("sell_1h", _L103_WHITE_CACHE.get("sell_1h", 21000.0))),
+                    "buy_1h": float(ema_st.get("buy_1h", _L103_WHITE_CACHE.get("buy_1h", 8000.0))),
+                    "tot_24h": float(ema_st.get("tot_24h", _L103_WHITE_CACHE.get("tot_24h", 1500000.0))),
+                    "st_tr_pos": 0,
+                    "st_seen_ids": set(),
+                    "st_seen_q": deque(maxlen=4000),
+                }
+            )
+
+        rt_dir = Path(getattr(trader, "rt_dir_override", None) or (BASE_DIR / "data" / "realtime"))
+        v_files = {
+            "safetrade": rt_dir / "prlusdt" / "depth.csv",
+            "gate": rt_dir / "prlusdt_gate" / "depth_gate.csv",
+            "ourbit": rt_dir / "prlusdt_ourbit" / "depth_ourbit.csv",
+            "bigone": rt_dir / "prlusdt_bigone" / "depth_bigone.csv",
+        }
+        v_maps: dict[str, dict[str, np.ndarray]] = {}
+        raw_feats = getattr(trader, "last_features", None) or {}
+        for vn, vfp in v_files.items():
+            if vfp.exists():
+                lns = _tail_csv_last(vfp, 6144)
+                ps = lns[-1].split(",") if lns else []
+                d1 = _parse_l500_223_line(ps, float(b1))
+                v_maps[vn] = {k: np.array([val], dtype=np.float32) for k, val in d1.items()}
+            else:
+                pfx_m = {"safetrade": "ST", "gate": "GATE", "ourbit": "OUR", "bigone": "BO"}[vn]
+                v_maps[vn] = {
+                    "bid_1_price": np.array([float(raw_feats.get(f"{pfx_m}_bid_1_price", b1) or b1)], dtype=np.float32),
+                    "ask_1_price": np.array([float(raw_feats.get(f"{pfx_m}_ask_1_price", a1) or a1)], dtype=np.float32),
+                    "deep_bid_vol": np.array([float(raw_feats.get(f"{pfx_m}_deep_bid_vol", 0.0) or 0.0)], dtype=np.float32),
+                    "deep_ask_vol": np.array([float(raw_feats.get(f"{pfx_m}_deep_ask_vol", 0.0) or 0.0)], dtype=np.float32),
+                    "max_bid_wall_price": np.array([float(raw_feats.get(f"{pfx_m}_max_bid_wall_price", b1) or b1)], dtype=np.float32),
+                    "max_bid_wall_qty": np.array([float(raw_feats.get(f"{pfx_m}_max_bid_wall_qty", 0.0) or 0.0)], dtype=np.float32),
+                    "max_ask_wall_price": np.array([float(raw_feats.get(f"{pfx_m}_max_ask_wall_price", a1) or a1)], dtype=np.float32),
+                    "max_ask_wall_qty": np.array([float(raw_feats.get(f"{pfx_m}_max_ask_wall_qty", 0.0) or 0.0)], dtype=np.float32),
+                    **{k_c: np.array([0.0], dtype=np.float32) for k_c in (
+                        "cum_bid_05pct", "cum_bid_1pct", "cum_bid_2pct", "cum_bid_3pct", "cum_bid_4pct", "cum_bid_6pct", "cum_bid_10pct",
+                        "cum_ask_05pct", "cum_ask_1pct", "cum_ask_2pct", "cum_ask_3pct", "cum_ask_5pct",
+                        "work_bid_wall_price", "work_bid_wall_qty", "work_ask_wall_price", "work_ask_wall_qty",
+                    )},
+                }
+
+        now_s = int(float(getattr(trader, "now_ts_override", None) or time.time()))
+        prev_ema_s = int(_L103_WHITE_CACHE.get("ema_sec", 0) or 0)
+        st_tr_p = rt_dir / "prlusdt" / "trades.csv"
+        a_1h_1s = 1.0 - math.exp(-1.0 / 3600.0)
+        a_24h_1s = 1.0 - math.exp(-1.0 / 86400.0)
+
+        if st_tr_p.exists():
+            sec_buckets: dict[int, tuple[float, float, float]] = {}
+            try:
+                sz_t = st_tr_p.stat().st_size
+                pos_t = int(_L103_WHITE_CACHE.get("st_tr_pos", 0) or 0)
+                if pos_t == 0 or pos_t > sz_t:
+                    pos_t = max(0, sz_t - 524288)
+                with open(st_tr_p, "r", encoding="utf-8", errors="ignore") as tf:
+                    if pos_t > 0:
+                        tf.seek(pos_t)
+                        _ = tf.readline()
+                    raw_t_lines = tf.readlines()
+                    _L103_WHITE_CACHE["st_tr_pos"] = tf.tell()
+                seen_s = _L103_WHITE_CACHE["st_seen_ids"]
+                seen_q = _L103_WHITE_CACHE["st_seen_q"]
+                from datetime import datetime as _dt_cls
+                for tln in raw_t_lines:
+                    tps = tln.strip().split(",")
+                    if len(tps) < 5 or tps[0] == "id":
+                        continue
+                    tid = tps[0]
+                    if tid in seen_s:
+                        continue
+                    if len(seen_q) == seen_q.maxlen:
+                        old_id = seen_q.popleft()
+                        seen_s.discard(old_id)
+                    seen_q.append(tid)
+                    seen_s.add(tid)
+                    try:
+                        px_t = float(tps[1])
+                        qt_t = max(0.0, float(tps[2]))
+                        sd_t = tps[3].strip().upper()
+                        ts_raw = tps[4].strip()
+                        try:
+                            fv = float(ts_raw)
+                            t_sec = int(fv / 1000.0 if fv > 1e12 else fv) + 1
+                        except Exception:
+                            t_sec = int(_dt_cls.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp()) + 1
+                        ob_v, os_v, op_v = sec_buckets.get(t_sec, (0.0, 0.0, px_t if px_t > 0 else float(b1)))
+                        if sd_t in ("BUY", "ASK"):
+                            ob_v += qt_t
+                        else:
+                            os_v += qt_t
+                        sec_buckets[t_sec] = (ob_v, os_v, px_t if px_t > 0 else op_v)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            if prev_ema_s <= 0 or (now_s - prev_ema_s) > 172800:
+                prev_ema_s = min(sec_buckets.keys()) - 1 if sec_buckets else (now_s - 1)
+            if now_s > prev_ema_s:
+                s_cur = float(_L103_WHITE_CACHE["sell_1h"])
+                b_cur = float(_L103_WHITE_CACHE["buy_1h"])
+                t_cur = float(_L103_WHITE_CACHE["tot_24h"])
+                start_s = max(prev_ema_s + 1, now_s - 86400)
+                if start_s > prev_ema_s + 1:
+                    skip_n = start_s - (prev_ema_s + 1)
+                    d1 = math.exp(-skip_n / 3600.0)
+                    d24 = math.exp(-skip_n / 86400.0)
+                    s_cur *= d1
+                    b_cur *= d1
+                    t_cur *= d24
+                for s_iter in range(start_s, now_s + 1):
+                    bv_i, sv_i, px_i = sec_buckets.get(s_iter, (0.0, 0.0, float(b1)))
+                    s_cur = (1.0 - a_1h_1s) * s_cur + a_1h_1s * (sv_i * 3600.0)
+                    b_cur = (1.0 - a_1h_1s) * b_cur + a_1h_1s * (bv_i * 3600.0)
+                    t_cur = (1.0 - a_24h_1s) * t_cur + a_24h_1s * ((sv_i + bv_i) * px_i * 86400.0)
+                _L103_WHITE_CACHE["sell_1h"] = s_cur
+                _L103_WHITE_CACHE["buy_1h"] = b_cur
+                _L103_WHITE_CACHE["tot_24h"] = t_cur
+                _L103_WHITE_CACHE["ema_sec"] = now_s
+        else:
+            sv_1s = float(raw_feats.get("ST_sell_vol", raw_feats.get("ST_sell_vol_1s", 0.0)) or 0.0)
+            bv_1s = float(raw_feats.get("ST_buy_vol", raw_feats.get("ST_buy_vol_1s", 0.0)) or 0.0)
+            if now_s != prev_ema_s:
+                _L103_WHITE_CACHE["sell_1h"] = (1.0 - a_1h_1s) * float(_L103_WHITE_CACHE["sell_1h"]) + a_1h_1s * (sv_1s * 3600.0)
+                _L103_WHITE_CACHE["buy_1h"] = (1.0 - a_1h_1s) * float(_L103_WHITE_CACHE["buy_1h"]) + a_1h_1s * (bv_1s * 3600.0)
+                _L103_WHITE_CACHE["tot_24h"] = (1.0 - a_24h_1s) * float(_L103_WHITE_CACHE["tot_24h"]) + a_24h_1s * ((sv_1s + bv_1s) * float(b1) * 86400.0)
+                _L103_WHITE_CACHE["ema_sec"] = now_s
+
+        sell_1h_arr = np.array([max(500.0, float(_L103_WHITE_CACHE["sell_1h"]))], dtype=np.float32)
+        buy_1h_arr = np.array([max(300.0, float(_L103_WHITE_CACHE["buy_1h"]))], dtype=np.float32)
+        tot_24h_arr = np.array([max(10000.0, float(_L103_WHITE_CACHE["tot_24h"]))], dtype=np.float32)
+
+        stat_cols = _L103_WHITE_CACHE["stat_cols"]
+        x_425 = np.array([float(raw_feats.get(c, 0.0) or 0.0) for c in stat_cols], dtype=np.float32)
+        x_425 = np.nan_to_num(x_425, nan=0.0, posinf=0.0, neginf=0.0)
+        on_tr_1h = np.array([float(raw_feats.get("onchain_transfer_vol_sum_1h", 0.0) or 0.0)], dtype=np.float32)
+
+        from _tools.build_l103_full_knowledge_state import compute_72d_l500_physical_features
+        x_72, _ = compute_72d_l500_physical_features(v_maps, sell_1h_arr, buy_1h_arr, tot_24h_arr, on_tr_1h)
+        x_625 = np.concatenate([x_425, x_72[0], z_128[:128].astype(np.float32)], axis=0)
+
+        z_rg = np.zeros_like(x_625, dtype=np.float32)
+        for j, tbl in enumerate(_L103_WHITE_CACHE["tables"]):
+            xj = float(x_625[j])
+            if tbl is None:
+                if abs(xj) > 1e-12:
+                    z_rg[j] = math.copysign(min(3.8, max(1.8, 1.8 + 0.5 * math.log1p(abs(xj)))), xj)
+            else:
+                uv, uz, sp_f = tbl
+                if sp_f > 0.5 and abs(xj) < 1e-12:
+                    z_rg[j] = 0.0
+                elif xj > float(uv[-1]):
+                    sc = max(float(uv[-1] - uv[max(0, len(uv) - 3)]), 1e-6)
+                    z_rg[j] = min(3.8, float(uz[-1]) + 0.35 * math.log1p((xj - float(uv[-1])) / sc))
+                elif xj < float(uv[0]):
+                    sc = max(float(uv[min(len(uv) - 1, 2)] - uv[0]), 1e-6)
+                    z_rg[j] = max(-3.8, float(uz[0]) - 0.35 * math.log1p((float(uv[0]) - xj) / sc))
+                else:
+                    z_rg[j] = float(np.interp(xj, uv, uz))
+
+        fk_96 = ((z_rg - _L103_WHITE_CACHE["mu_zca"]) @ _L103_WHITE_CACHE["W_white"]).astype(np.float32)
+        stm = v_maps["safetrade"]
+        l500_16 = np.array(
+            [
+                stm["cum_bid_05pct"][0], stm["cum_bid_1pct"][0], stm["cum_bid_2pct"][0], stm["cum_bid_3pct"][0],
+                stm["cum_bid_4pct"][0], stm["cum_bid_6pct"][0], stm["cum_bid_10pct"][0],
+                stm["cum_ask_05pct"][0], stm["cum_ask_1pct"][0], stm["cum_ask_2pct"][0], stm["cum_ask_3pct"][0], stm["cum_ask_5pct"][0],
+                stm["work_bid_wall_price"][0], stm["work_bid_wall_qty"][0],
+                sell_1h_arr[0], buy_1h_arr[0],
+            ],
+            dtype=np.float32,
+        )
+        return np.concatenate([z_128[:128].astype(np.float32), fk_96, l500_16], axis=0)
+    except Exception as e_w:
+        if time.time() - float(_L103_WHITE_CACHE.get("last_warn_ts", 0.0)) > 60.0:
+            _L103_WHITE_CACHE["last_warn_ts"] = time.time()
+            print(f"  ⚠️ [L103 LIVE WHITENER WARN]: {e_w}")
+        return z_128
+
+
+_L98_STAT_CACHE: Dict[str, Any] = {"ready": False}
+
+
+def _eval_l98_stationary_16d_live(trader, b1: float, a1: float) -> Optional[np.ndarray]:
+    """Прямой субмиллисекундный инференс стационарной 6-биржевой воронки L98 (425f O1 + 6D Wave + 94D O2 -> 16D)."""
+    raw_feats = getattr(trader, "last_features", None)
+    if not raw_feats or not isinstance(raw_feats, dict):
+        return None
+    try:
+        now_chk = time.time()
+        win_ov = getattr(trader, "l98_win_override", None)
+        if win_ov and _L98_STAT_CACHE.get("ready") == "ok" and _L98_STAT_CACHE.get("win_name") != win_ov:
+            _L98_STAT_CACHE["ready"] = False
+        elif not win_ov and _L98_STAT_CACHE.get("ready") == "ok" and (now_chk - float(_L98_STAT_CACHE.get("last_win_chk", 0.0))) > 60.0:
+            _L98_STAT_CACHE["last_win_chk"] = now_chk
+            d_o1_chk = BASE_DIR / "models/prl/l98_o1_wf"
+            if d_o1_chk.exists():
+                w_chk = sorted([d.name for d in d_o1_chk.glob("win_*") if d.is_dir()], key=lambda s: int(s.split("_")[1]))
+                if w_chk and w_chk[-1] != _L98_STAT_CACHE.get("win_name"):
+                    _L98_STAT_CACHE["ready"] = False
+
+        if not _L98_STAT_CACHE.get("ready"):
+            import json
+            import xgboost as xgb
+
+            f_p = BASE_DIR / "data/features/selected_features_stationary_v2.json"
+            d_o1 = BASE_DIR / "models/prl/l98_o1_wf"
+            d_ow = BASE_DIR / "models/prl/l98_wave_wf"
+            d_o2 = BASE_DIR / "models/prl/l98_o2_wf"
+            if not (f_p.exists() and d_o1.exists() and d_ow.exists() and d_o2.exists()):
+                _L98_STAT_CACHE["ready"] = "unavailable"
+                return None
+            stat_cols = json.loads(f_p.read_text())["feature_order"]
+            w1_l = sorted([d for d in d_o1.glob("win_*") if d.is_dir()], key=lambda p: int(p.name.split("_")[1]))
+            ww_l = sorted([d for d in d_ow.glob("win_*") if d.is_dir()], key=lambda p: int(p.name.split("_")[1]))
+            w2_l = sorted([d for d in d_o2.glob("win_*") if d.is_dir()], key=lambda p: int(p.name.split("_")[1]))
+            if not (w1_l and ww_l and w2_l):
+                _L98_STAT_CACHE["ready"] = "unavailable"
+                return None
+            if win_ov and (d_o1 / win_ov).is_dir() and (d_ow / win_ov).is_dir() and (d_o2 / win_ov).is_dir():
+                w1_d, ww_d, w2_d = d_o1 / win_ov, d_ow / win_ov, d_o2 / win_ov
+            else:
+                w1_d, ww_d, w2_d = w1_l[-1], ww_l[-1], w2_l[-1]
+
+            def _ld_ubj(fp: Path):
+                b = xgb.Booster()
+                b.load_model(str(fp))
+                b.feature_names = None
+                b.set_param({"nthread": 1})
+                return b
+
+            o1_12 = [_ld_ubj(w1_d / f"xgb_h{h}s.ubj") for h in (1, 2, 5, 10, 20, 40, 80, 160, 320, 600, 900, 1800)]
+            ow_6 = [
+                _ld_ubj(ww_d / f"{wn}.ubj")
+                for wn in ("wave_ret_h300s", "wave_ret_h900s", "wave_ret_h1800s", "wave_ret_h3600s", "wave_launch_30m", "wave_top_15m")
+            ]
+            o2_need = {
+                nm: _ld_ubj(w2_d / f"{nm}.ubj")
+                for nm in ("adverse_selection_5s", "ask_sweep_5s", "guard_crash_300s", "exec_fill_30s", "guard_bleed_180s", "guard_crash_600s", "carousel_success_240s")
+            }
+            extra10_cols = [
+                "leadlag_gate_minus_st_5s_ticks", "leadlag_gate_minus_st_20s_ticks", "leadlag_gate_minus_st_60s_ticks",
+                "GATE_cvd_norm_20s", "GATE_ofi_norm_20s", "leadlag_our_minus_st_20s_ticks",
+                "OUR_cvd_norm_20s", "ST_imbalance_top10", "ST_liquidity_density_decay", "macro_btc_ret_60s_bps",
+            ]
+            _L98_STAT_CACHE.update({
+                "ready": "ok",
+                "win_name": w1_d.name,
+                "last_win_chk": time.time(),
+                "stat_cols": stat_cols,
+                "extra10_cols": extra10_cols,
+                "x_stat": np.zeros((1, len(stat_cols)), dtype=np.float32),
+                "x_94": np.zeros((1, 94), dtype=np.float32),
+                "o1_12": o1_12,
+                "ow_6": ow_6,
+                "o2_need": o2_need,
+                "c_vals": np.array([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], dtype=np.float32),
+            })
+        if _L98_STAT_CACHE.get("ready") != "ok":
+            return None
+
+        xs = _L98_STAT_CACHE["x_stat"]
+        for i_c, col_n in enumerate(_L98_STAT_CACHE["stat_cols"]):
+            vc = float(raw_feats.get(col_n, 0.0) or 0.0)
+            xs[0, i_c] = vc if math.isfinite(vc) else 0.0
+
+        c_vals = _L98_STAT_CACHE["c_vals"]
+        ez12 = np.zeros(12, dtype=np.float32)
+        a48 = []
+        ext12 = []
+        p80_v = None
+        for hi, bst in enumerate(_L98_STAT_CACHE["o1_12"]):
+            pc = bst.inplace_predict(xs)[0]
+            ez_h = float(np.dot(pc, c_vals))
+            ez12[hi] = ez_h
+            if hi < 8:
+                conf_h = float(1.0 - pc[3])
+                bias_h = float(np.sum(pc[4:]) - np.sum(pc[:3]))
+                ent_h = float(-np.sum(pc * np.log(np.maximum(pc, 1e-6))))
+                a48.extend([ez_h, conf_h, bias_h, float(pc[0]), float(pc[6]), ent_h])
+                if hi == 6:
+                    p80_v = pc
+            else:
+                ext12.extend([ez_h, float(pc[0] + pc[1]), float(pc[5] + pc[6])])
+
+        w6 = np.array([float(mw.inplace_predict(xs)[0]) for mw in _L98_STAT_CACHE["ow_6"]], dtype=np.float32)
+
+        bq10 = getattr(trader, "last_clean_bq_10", np.full(10, 10.0, dtype=np.float32))
+        aq10 = getattr(trader, "last_clean_aq_10", np.full(10, 10.0, dtype=np.float32))
+        bq1, aq1 = max(0.0, float(bq10[0])), max(0.0, float(aq10[0]))
+        bq5, aq5 = max(0.0, float(np.sum(bq10[:5]))), max(0.0, float(np.sum(aq10[:5])))
+        fh30 = _LIVE_WF_CACHE.get("flow_hist_30s") or []
+        buy10 = max(0.0, float(getattr(trader, "last_buy_vol_10s", 0.0)))
+        fh10 = list(getattr(trader, "flow_hist_10s", []))
+        sell10 = max(0.0, float(sum(x[3] for x in fh10[-10:]))) if fh10 else 0.0
+        buy30 = max(buy10, float(sum(x[1] for x in fh30))) if len(fh30) >= 3 else buy10 * 3.0
+        sell30 = max(sell10, float(sum(x[2] for x in fh30))) if len(fh30) >= 3 else sell10 * 3.0
+        st_mid = max(1e-4, 0.5 * (b1 + a1))
+        bo_b1 = float(getattr(trader, "last_bo_b1", 0.0))
+        bo_a1 = float(getattr(trader, "last_bo_a1", 0.0))
+        bo_mid = 0.5 * (bo_b1 + bo_a1) if (bo_b1 > 1e-4 and bo_a1 > 1e-4) else st_mid
+        arb_bps = float(np.clip((bo_mid - st_mid) / st_mid * 1e4, -100.0, 100.0))
+        sp_bps = float(np.clip((a1 - b1) / st_mid * 1e4, 1.0, 150.0))
+        sp_hist = _LIVE_WF_CACHE.get("sp_hist_15s") or [(time.time(), sp_bps)]
+        now_s = time.time()
+        past_sp = next((x[1] for x in sp_hist if (now_s - x[0]) >= 14.0), sp_hist[0][1])
+
+        lob18 = [
+            math.log1p(bq1), math.log1p(aq1), math.log1p(bq5), math.log1p(aq5),
+            bq1 / (bq5 + 1e-4), aq1 / (aq5 + 1e-4), sp_bps, sp_bps - past_sp,
+            math.log1p(buy10), math.log1p(sell10), math.log1p(buy30), math.log1p(sell30),
+            (bq1 - aq1) / (bq1 + aq1 + 1e-4), (bq5 - aq5) / (bq5 + aq5 + 1e-4),
+            min(10.0, min(buy30, sell30) / (max(bq1, aq1) + 50.0)),
+            min(10.0, sell30 / (bq1 + 50.0)), min(10.0, buy30 / (aq1 + 50.0)), arb_bps,
+        ]
+        ex10 = []
+        for cn in _L98_STAT_CACHE["extra10_cols"]:
+            vx = float(raw_feats.get(cn, 0.0) or 0.0)
+            ex10.append(vx if math.isfinite(vx) else 0.0)
+
+        x94 = _L98_STAT_CACHE["x_94"]
+        x94[0, :18] = lob18
+        x94[0, 18:66] = a48
+        x94[0, 66:78] = ext12
+        x94[0, 78:84] = w6
+        x94[0, 84:94] = ex10
+
+        o2m = _L98_STAT_CACHE["o2_need"]
+        p_adv = float(o2m["adverse_selection_5s"].inplace_predict(x94)[0])
+        p_swp = float(o2m["ask_sweep_5s"].inplace_predict(x94)[0])
+        p_c300 = float(o2m["guard_crash_300s"].inplace_predict(x94)[0])
+        p_f30 = float(o2m["exec_fill_30s"].inplace_predict(x94)[0])
+        p_b180 = float(o2m["guard_bleed_180s"].inplace_predict(x94)[0])
+        p_c600 = float(o2m["guard_crash_600s"].inplace_predict(x94)[0])
+        p_car = float(o2m["carousel_success_240s"].inplace_predict(x94)[0])
+
+        out16 = np.zeros(16, dtype=np.float32)
+        out16[0] = float(np.clip(0.5 * (ez12[5] + ez12[6]), -3.0, 3.0))
+        out16[1] = float(np.clip(ez12[8], -3.0, 3.0))
+        out16[2] = float(np.clip(ez12[9], -3.0, 3.0))
+        out16[3] = float(np.clip(ez12[11], -3.0, 3.0))
+        if p80_v is not None:
+            out16[4] = float(np.clip(((p80_v[5] + p80_v[6]) - (p80_v[0] + p80_v[1])) * 3.0, -2.0, 2.0))
+            out16[5] = float(np.clip(p80_v[3], 0.0, 1.0))
+        out16[6] = float(math.tanh(float(w6[0]) * 1.5))
+        out16[7] = float(math.tanh(float(w6[1]) * 0.85))
+        out16[8] = float(math.tanh(float(w6[2]) * 0.50))
+        out16[9] = float(math.tanh(float(w6[3]) * 0.30))
+        out16[10] = float(np.clip(w6[4], 0.0, 1.0))
+        out16[11] = float(np.clip(w6[5], 0.0, 1.0))
+        out16[12] = float(np.clip(p_f30 - p_adv, -1.0, 1.0))
+        out16[13] = float(np.clip(p_swp, 0.0, 1.0))
+        out16[14] = float(np.clip(p_car, 0.0, 1.0))
+        out16[15] = float(np.clip(max(p_c300, p_c600, p_b180), 0.0, 1.0))
+        return out16
+    except Exception:
+        return None
 
 
 def _msk_ms() -> str:
@@ -1418,6 +2245,7 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
     a_qty = np.array([float(s.get("qty", 0.0)) for s in trader.ask_slots], dtype=np.float32)
 
     z_mkt = build_live_hybrid_market_obs_40d(trader, b1, a1)
+    z_mkt_128 = z_mkt[:MKT_DIM_ORDER3]
 
     # Изолированный канареечный прибор широкого спреда (8 PRL, авто-стоп -$2.50 / 80 кругов):
     bp10_pre = np.asarray(getattr(trader, "last_clean_bp_10", [b1] * 10), dtype=np.float32)[:10]
@@ -1429,7 +2257,7 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
     try:
         from _tools.canary_scalp_probe import step_canary_scalp
         can_info = step_canary_scalp(
-            trader=trader, b1=b1, a1=a1, z_mkt=z_mkt,
+            trader=trader, b1=b1, a1=a1, z_mkt=z_mkt_128,
             bp10_live=bp10_pre, bq10_live=bq10_pre, ap10_live=ap10_pre, aq10_live=aq10_pre,
             roll_sell_1s=rs_1s_pre, now_ts=now_ts,
         )
@@ -1445,7 +2273,7 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
     if not getattr(trader.order3_engine, "_mem_warmed", False):
         with torch.no_grad():
             eng_w = trader.order3_engine
-            zm_w = _scale_mkt_44d(torch.from_numpy(z_mkt).to(device=eng_w.device, dtype=torch.float32).view(1, MKT_DIM_ORDER3), torch.float32)
+            zm_w = _scale_mkt_44d(torch.from_numpy(z_mkt_128).to(device=eng_w.device, dtype=torch.float32).view(1, MKT_DIM_ORDER3), torch.float32)
             pw = zm_w @ eng_w.w1_mkt + eng_w.b1
             h1w = torch.relu(pw[:, :256]) * (2.0 * torch.sigmoid(pw[:, 256:384])).repeat_interleave(2, dim=-1)
             rpw = h1w @ eng_w.w_res1 + eng_w.b_res1
@@ -1528,7 +2356,7 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
         best_b_age = min(2.0, max(0.0, (now_ts - best_b_act) / 60.0)) if (has_b and best_b_act > 0) else 0.0
         best_a_age = min(2.0, max(0.0, (now_ts - best_a_act) / 60.0)) if (has_a and best_a_act > 0) else 0.0
 
-        zm_sc = _scale_mkt_44d(torch.from_numpy(z_mkt).float(), torch.float32).numpy()
+        zm_sc = _scale_mkt_44d(torch.from_numpy(z_mkt_128).float(), torch.float32).numpy()
         z_ag[62] = best_b_age
         z_ag[63] = best_a_age
         z_ag[64] = float(zm_sc[12]) if len(zm_sc) > 12 else 0.0
@@ -1538,6 +2366,7 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
         z_ag[68] = float(zm_sc[44]) if len(zm_sc) > 44 else 0.0
         z_ag[69] = float(zm_sc[48]) if len(zm_sc) > 48 else 0.0
 
+        trader.order3_engine.maybe_restore_runtime_state()
         z_ag[70:86] = trader.order3_engine.mem_h[:, :16].squeeze(0).cpu().numpy()
         z_ag[86:98] = np.where(b_qty > 1e-6, np.clip(np.where(b_act_ts > 0.0, (float(now_ts) - b_act_ts) / 60.0, 0.0), 0.0, 2.0), -1.0).astype(np.float32)
         z_ag[98:110] = np.where(a_qty > 1e-6, np.clip(np.where(a_act_ts > 0.0, (float(now_ts) - a_act_ts) / 60.0, 0.0), 0.0, 2.0), -1.0).astype(np.float32)
@@ -1911,7 +2740,10 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
         raw_sh_b = min(float(plan["pi_bid"][s]), full_sh_b)
         share_s = renorm_b * full_sh_b + (1.0 - renorm_b) * raw_sh_b
         alloc_s_usd = min(avail_b_usd * share_s * 0.998, rem_batch_usd)
-        q_s = math.floor((alloc_s_usd / max(1e-6, px_s * 1.0025)) * 10000.0) / 10000.0
+        raw_q_b = alloc_s_usd / max(1e-6, px_s * 1.0025)
+        if plan.get("is_l111", False):
+            raw_q_b = min(raw_q_b, 1.15 * float(plan["q_target_b"][s]))
+        q_s = math.floor(raw_q_b * 10000.0) / 10000.0
         if q_s >= min_amt and px_s > 0 and (q_s * px_s) >= 12.0:
             b_tasks.append((s, q_s, px_s))
             rem_batch_usd = max(0.0, rem_batch_usd - q_s * px_s * 1.0025)
@@ -1920,7 +2752,8 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
 
     # 4. Постановка Ask-слотов 1-в-1 с fused_order3_clean_tick.py (эндогенный резерв renorm_blend):
     res_a_qty = sum(float(s.get("qty", 0.0)) for s in trader.ask_slots if s.get("id") is not None)
-    avail_a_qty = max(0.0, min(core_pos_qty - res_a_qty, float(getattr(trader, "ex_coin_free", core_pos_qty))))
+    ask_act_f = float(plan.get("ask_act_frac", 1.0))
+    avail_a_qty = max(0.0, min(core_pos_qty * ask_act_f - res_a_qty, float(getattr(trader, "ex_coin_free", core_pos_qty))))
 
     cand_a_slots = [
         s for s in sorted(range(12), key=lambda i: float(plan["pi_ask"][i]), reverse=True)
@@ -1939,15 +2772,21 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
         full_sh_a = (float(plan["pi_ask"][s]) + 1e-5) / max(1e-6, sum_pi_a)
         raw_sh_a = min(float(plan["pi_ask"][s]), full_sh_a)
         share_a = renorm_b * full_sh_a + (1.0 - renorm_b) * raw_sh_a
-        q_s = math.floor((avail_a_qty * share_a) * 10000.0) / 10000.0
+        raw_q_a = avail_a_qty * share_a
+        if plan.get("is_l111", False):
+            raw_q_a = min(raw_q_a, 1.15 * float(plan["q_target_a"][s]))
+        q_s = math.floor(raw_q_a * 10000.0) / 10000.0
         if q_s >= min_amt:
             a_tasks.append((s, q_s, px_s))
         else:
             trader.order3_engine.api_tokens = min(LIVE_TOKEN_BUCKET_CAP, trader.order3_engine.api_tokens + 1.0)
 
     # 5. Единый параллельный сетевой залп Buy + Sell в 6 потоков (USDT и PRL независимы — 1 RTT вместо 2!):
+    trader.order3_engine.maybe_save_runtime_state(now_ts)
     m_idx = int(np.argmax(plan["g_mode"]))
     m_prob = float(plan["g_mode"][m_idx])
+    k_tag = str(plan.get("kern_top_tag", ""))
+    k_sfx = f" | {k_tag}" if k_tag else ""
     joint_tasks = [("buy", s, q_s, px_s) for s, q_s, px_s in b_tasks] + [("sell", s, q_s, px_s) for s, q_s, px_s in a_tasks]
     if joint_tasks:
         joint_res = list(
@@ -1962,12 +2801,12 @@ def execute_live_24slot_order3(trader, b1: float, a1: float) -> None:
                     init_qa_b = 0.0 if p_act > (b1 + 0.1 * t_sz) else float(plan["t_vis_bq"][s])
                     trader.ex_usdt_free = max(0.0, trader.ex_usdt_free - q_act * p_act * 1.001)
                     trader.bid_slots[s] = {"slot": s, "id": oid_n, "px": p_act, "qty": q_act, "act_ts": now_ts, "acc_fill": 0.0, "qa": init_qa_b, "qa0": init_qa_b}
-                    print(f"  📥 [NEURAL PLACE BID #{s:02d}] id={oid_n} | {q_act:.4f} PRL @ ${p_act:.{p_prec}f} (Mode#{m_idx}={m_prob:.0%} | E={exp_b:.0%}) | t={_msk_ms()}")
+                    print(f"  📥 [NEURAL PLACE BID #{s:02d}] id={oid_n} | {q_act:.4f} PRL @ ${p_act:.{p_prec}f} (Mode#{m_idx}={m_prob:.0%}{k_sfx} | E={exp_b:.0%}) | t={_msk_ms()}")
                 else:
                     init_qa_a = 0.0 if p_act < (a1 - 0.1 * t_sz) else float(plan["t_vis_aq"][s])
                     trader.ex_coin_free = max(0.0, float(getattr(trader, "ex_coin_free", 0.0)) - q_act)
                     trader.ask_slots[s] = {"slot": s, "id": oid_n, "px": p_act, "qty": q_act, "act_ts": now_ts, "acc_fill": 0.0, "qa": init_qa_a, "qa0": init_qa_a}
-                    print(f"  📤 [NEURAL PLACE ASK #{s:02d}] id={oid_n} | {q_act:.4f} PRL @ ${p_act:.{p_prec}f} (Mode#{m_idx}={m_prob:.0%}) | t={_msk_ms()}")
+                    print(f"  📤 [NEURAL PLACE ASK #{s:02d}] id={oid_n} | {q_act:.4f} PRL @ ${p_act:.{p_prec}f} (Mode#{m_idx}={m_prob:.0%}{k_sfx}) | t={_msk_ms()}")
 
     if b_tasks or a_tasks or to_cnl_b or to_cnl_a:
         trader._save_wallet()

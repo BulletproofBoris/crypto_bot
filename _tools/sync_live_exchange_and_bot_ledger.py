@@ -37,7 +37,7 @@ if str(BASE_DIR) not in sys.path:
 from _tools.vps_config import create_ssh_client
 
 HIST_LOG = BASE_DIR / "data" / "vps_live_history" / "full_live_rl_trader_history.log"
-SYNC_META = BASE_DIR / "logs" / "l95_9h_marathon" / "last_sync_meta.json"
+SYNC_META = BASE_DIR / "data" / "logs" / "last_sync_meta.json"
 RE_TS = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+) MSK")
 MSK_TZ = timezone(timedelta(hours=3))
 
@@ -171,6 +171,9 @@ def run_local_rebuild(gpu_id_for_xgb: str = "1") -> dict:
         ([py, "_tools/prepare_1s_dataset.py", "--coin", "prl"], "Инкрементальный расчёт 223 колонок prl_1s_features.parquet"),
         ([py, "_tools/build_600h_guard_dataset.py"], "Обновление тензорного кэша стакана rl_guard_lob_cache_600h.npz"),
         ([py, "_tools/build_l94_write_once_ledger.py"], "Инкрементальное дообучение Write-Once реестра (Order-1 + Wave + Order-2 + Order-2.5 -> 112D)"),
+        ([py, "_tools/build_l98_stationary_funnel.py"], "Инкрементальное дообучение стационарной 6-биржевой воронки L98 (O1 + Wave + O2-94D)"),
+        ([py, "_tools/build_l100_market_obs_128d.py"], "Сборка обновлённого стационарного тензора rl_hybrid_market_obs_128d.npz (DEC + RAW)"),
+        ([py, "_tools/build_l103_full_knowledge_state.py"], "Сборка 625-канального Full-Knowledge Rank-Gauss + ZCA-96D и лестницы L500"),
     ]
     for cmd, desc in steps:
         _log(f"⏳ {desc}...")

@@ -46,16 +46,16 @@ if (root / "data/logs/live_rl_trader.log").exists():
 
 re_tick = re.compile(
     r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+) MSK \| #(\d+)\] "
-    r"Bid=([\d.]+) Ask=([\d.]+) \| Act=(\S+)\s*\| Slots=\[B:(\d+)/12 A:(\d+)/12\](?:\s+M#[^\s|]+)?\s*\| "
+    r"Bid=([\d.]+) Ask=([\d.]+) \| Act=(\S+)\s*\| Slots=\[B:(\d+)/(?:12|6) A:(\d+)/(?:12|6)\](?:\s+M#[^\s|]+)?\s*\| "
     r"Reg=(\S+) .*?Equity=\$([\d.]+) \(([+-][\d.]+)\$(?:\s*/\s*[+-]?[\d.]+%|\s*\))?(?:\s*\))? \| ([\d.]+) ms"
 )
 re_fill_b = re.compile(r"\[24-SLOT FILL BID #(\d+)\] \+([\d.]+) PRL @ \$([\d.]+)")
 re_fill_a = re.compile(r"\[24-SLOT FILL ASK #(\d+)\] -([\d.]+) PRL @ \$([\d.]+) \| PnL=([+-][\d.]+)\$")
-re_place_b = re.compile(r"\[(?:24-SLOT|ORCH|NEURAL) PLACE BID #(\d+)\]")
-re_place_a = re.compile(r"\[(?:24-SLOT|ORCH|NEURAL) PLACE ASK #(\d+)\]")
-re_cancel_b = re.compile(r"\[(?:24-SLOT|ORCH|NEURAL) CANCEL BID #(\d+)")
-re_cancel_a = re.compile(r"\[(?:24-SLOT|ORCH|NEURAL) CANCEL ASK #(\d+)")
-re_champ = re.compile(r"(Подключен боевой 24-слотовый Чемпион|HOT-RELOAD.*?CHAMPION).*?(?:\(([^)]+)\)|из\s+(\S+))")
+re_place_b = re.compile(r"\[(?:24-SLOT|ORCH|NEURAL|O4-v2|O5-SUBSEC) PLACE BID (?:#|V)(\d+)\]")
+re_place_a = re.compile(r"\[(?:24-SLOT|ORCH|NEURAL|O4-v2|O5-SUBSEC) PLACE ASK (?:#|V)(\d+)\]")
+re_cancel_b = re.compile(r"\[(?:24-SLOT|ORCH|NEURAL|O4-v2) CANCEL BID (?:#|V)(\d+)")
+re_cancel_a = re.compile(r"\[(?:24-SLOT|ORCH|NEURAL|O4-v2) CANCEL ASK (?:#|V)(\d+)")
+re_champ = re.compile(r"(Подключен боевой 24-слотовый Чемпион|HOT-RELOAD.*?(?:CHAMPION|STAGE-A|CALMTURBO)).*?(?:\(([^)]+)\)|из\s+(\S+))")
 re_sub = re.compile(r"Изолированный субсчет бота: кэш=\$([\d.]+) USDT, поз=([\d.]+) PRL")
 
 def new_seg(name="unknown"):
@@ -105,7 +105,19 @@ for lf in log_files:
                 if cur["ticks"] > 0 or cur["fill_b_cnt"] > 0 or cur["fill_a_cnt"] > 0:
                     segments.append(cur)
                 champ_raw = mc.group(2) or mc.group(3) or "Order3_v1"
-                if "Order-3" in line or "ORDER-3" in line:
+                if "ORDER-9 SOVEREIGN" in line or "M#v9S" in line:
+                    cname = "Order9_Sovereign_v1"
+                elif "ORDER-8 TRINITY" in line or "M#v8T" in line:
+                    cname = "Order8_Trinity_S2_v1"
+                elif "CALMTURBO" in line:
+                    cname = "Order6_CalmTurbo_Bold_v1"
+                elif "ORDER-5 STAGE-A" in line:
+                    cname = "Order5_StageA_W1_FullSpread"
+                elif "ORDER-4 v3" in line:
+                    cname = "Order4_v3_BasisShield_160D"
+                elif "ORDER-4 v2" in line:
+                    cname = "Order4_v2_WideSpread_160D"
+                elif "Order-3" in line or "ORDER-3" in line:
                     cname = "Order3_v1_Continuous"
                 else:
                     cname = champ_raw.split(",")[0].strip()

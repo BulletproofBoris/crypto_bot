@@ -67,7 +67,7 @@ class LiveFeatureStreamer:
         self.onchain_path = self.rt_dir / "onchain" / "prl_onchain.csv"
 
         self.seed_template = seed_df.iloc[-1:].copy().reset_index(drop=True)
-        self.buf_len = 310
+        self.buf_len = 1500
         self.raw_rows = deque(maxlen=self.buf_len)
         self.compact_rows = deque(maxlen=self.buf_len)
         self.st_delta_hist = deque([0.0] * 900, maxlen=900)
@@ -173,6 +173,8 @@ class LiveFeatureStreamer:
 
         d[f"{prefix}_bids_vol_top5"] = b5_q
         d[f"{prefix}_asks_vol_top5"] = a5_q
+        d[f"{prefix}_bids_vol_top10"] = b10_q
+        d[f"{prefix}_asks_vol_top10"] = a10_q
         d[f"{prefix}_bids_usd_top5"] = float(np.sum(bp[:5] * bq[:5]))
         d[f"{prefix}_asks_usd_top5"] = float(np.sum(ap[:5] * aq[:5]))
         d[f"{prefix}_imbalance_top5"] = (b5_q - a5_q) / (b5_q + a5_q) if (b5_q + a5_q) > 0 else 0.0
@@ -391,21 +393,48 @@ class LiveFeatureStreamer:
 
     def _warmup_from_seed_and_rt(self, seed_df: pd.DataFrame):
         base_dict = seed_df.iloc[-1].to_dict()
-        for _, r in seed_df.tail(self.buf_len).iterrows():
+        tail_seed = seed_df.tail(self.buf_len)
+        base_now_s = int(datetime.now(timezone.utc).timestamp())
+        n_seed = len(tail_seed)
+        for idx_s, (_, r) in enumerate(tail_seed.iterrows()):
             d = r.to_dict()
-            d["_ts"] = pd.Timestamp.now(tz="UTC")
+            for pfx in ("ST", "BO", "GATE", "OUR"):
+                if f"{pfx}_bids_vol_top10" not in d and f"{pfx}_bids_vol_top5" in d:
+                    b5 = float(d.get(f"{pfx}_bids_vol_top5", 0.0) or 0.0)
+                    if f"{pfx}_bid_6_qty" in d:
+                        d[f"{pfx}_bids_vol_top10"] = float(sum(float(d.get(f"{pfx}_bid_{k}_qty", 0.0) or 0.0) for k in range(1, 11)))
+                    elif f"{pfx}_bid_convexity_top10" in d:
+                        cvb = min(0.9999, max(-0.999999, float(d.get(f"{pfx}_bid_convexity_top10", 0.0) or 0.0)))
+                        d[f"{pfx}_bids_vol_top10"] = max(b5, (2.0 * b5 + cvb) / max(1.0 - cvb, 1e-5))
+                if f"{pfx}_asks_vol_top10" not in d and f"{pfx}_asks_vol_top5" in d:
+                    a5 = float(d.get(f"{pfx}_asks_vol_top5", 0.0) or 0.0)
+                    if f"{pfx}_ask_6_qty" in d:
+                        d[f"{pfx}_asks_vol_top10"] = float(sum(float(d.get(f"{pfx}_ask_{k}_qty", 0.0) or 0.0) for k in range(1, 11)))
+                    elif f"{pfx}_ask_convexity_top10" in d:
+                        cva = min(0.9999, max(-0.999999, float(d.get(f"{pfx}_ask_convexity_top10", 0.0) or 0.0)))
+                        d[f"{pfx}_asks_vol_top10"] = max(a5, (2.0 * a5 + cva) / max(1.0 - cva, 1e-5))
+            ts_val = d.get("timestamp")
+            if ts_val is not None:
+                try:
+                    sec_i = int(pd.Timestamp(ts_val).timestamp())
+                except Exception:
+                    sec_i = base_now_s - n_seed + 1 + idx_s
+            else:
+                sec_i = base_now_s - n_seed + 1 + idx_s
+            d["_ts"] = pd.Timestamp(sec_i, unit="s", tz="UTC")
+            self._last_step_sec = sec_i
             self._append_row_buffers(d)
 
-        st_lines = self._tail_lines(self.st_depth_path, n=7500)
-        bo_lines = self._tail_lines(self.bo_depth_path, n=4000)
-        gate_lines = self._tail_lines(self.gate_depth_path, n=4000)
-        our_lines = self._tail_lines(self.our_depth_path, n=4000)
-        m_lines = self._tail_lines(self.macro_path, n=4000)
-        on_lines = self._tail_lines(self.onchain_path, n=600)
-        st_tr_Map = self._bucket_trades(self._tail_lines(self.st_trades_path, n=4000), "ST", self._seen_st_trade_ids, self._seen_st_trade_set)
-        bo_tr_Map = self._bucket_trades(self._tail_lines(self.bo_trades_path, n=4000), "BO", self._seen_bo_trade_ids, self._seen_bo_trade_set)
-        gate_tr_Map = self._bucket_trades(self._tail_lines(self.gate_trades_path, n=4000), "GATE", self._seen_gate_trade_ids, self._seen_gate_trade_set)
-        our_tr_Map = self._bucket_trades(self._tail_lines(self.our_trades_path, n=4000), "OUR", self._seen_our_trade_ids, self._seen_our_trade_set)
+        st_lines = self._tail_lines(self.st_depth_path, n=14000)
+        bo_lines = self._tail_lines(self.bo_depth_path, n=8000)
+        gate_lines = self._tail_lines(self.gate_depth_path, n=8000)
+        our_lines = self._tail_lines(self.our_depth_path, n=8000)
+        m_lines = self._tail_lines(self.macro_path, n=8000)
+        on_lines = self._tail_lines(self.onchain_path, n=1400)
+        st_tr_Map = self._bucket_trades(self._tail_lines(self.st_trades_path, n=8000), "ST", self._seen_st_trade_ids, self._seen_st_trade_set)
+        bo_tr_Map = self._bucket_trades(self._tail_lines(self.bo_trades_path, n=8000), "BO", self._seen_bo_trade_ids, self._seen_bo_trade_set)
+        gate_tr_Map = self._bucket_trades(self._tail_lines(self.gate_trades_path, n=8000), "GATE", self._seen_gate_trade_ids, self._seen_gate_trade_set)
+        our_tr_Map = self._bucket_trades(self._tail_lines(self.our_trades_path, n=8000), "OUR", self._seen_our_trade_ids, self._seen_our_trade_set)
 
         if st_lines:
             self.raw_rows.clear()
@@ -551,6 +580,7 @@ class LiveFeatureStreamer:
                     d["arb_bo_buy_st_sell"] = float(d["ST_bid_1_price"]) - float(d["BO_ask_1_price"])
                     d["mid_price_diff"] = float(d.get("BO_mid_price", 0.0)) - float(d.get("ST_mid_price", 0.0))
                 d["_ts"] = pd.Timestamp(s, unit="s", tz="UTC")
+                self._last_step_sec = s
                 self._append_row_buffers(d)
 
         for p, attr in (
@@ -612,8 +642,45 @@ class LiveFeatureStreamer:
         d["_l2_cleaned"] = 1.0
 
     def step(self, rest_depth: dict, now_utc: datetime, own_orders: dict = None) -> pd.DataFrame:
+        now_s = int(now_utc.timestamp())
+        prev_s = int(getattr(self, "_last_step_sec", now_s - 1))
+
+        # Гарантируем строгий шаг 1.000 Гц (1 строка === 1 секунда) при любых задержках цикла на VPS (2..30с):
+        if now_s > prev_s + 1:
+            n_gap = min(now_s - prev_s - 1, 30)
+            for g_i in range(n_gap):
+                s_pad = now_s - n_gap + g_i
+                d_pad = dict(self.raw_rows[-1])
+                d_pad["_ts"] = pd.Timestamp(s_pad, unit="s", tz="UTC")
+                for ex_p in ("BO", "GATE", "OUR"):
+                    if f"{ex_p}_sec_since_tick" in d_pad:
+                        d_pad[f"{ex_p}_sec_since_tick"] = float(d_pad[f"{ex_p}_sec_since_tick"]) + 1.0
+                self._sec_since_block = min(600.0, self._sec_since_block + 1.0)
+                d_pad["onchain_seconds_since_block"] = float(self._sec_since_block)
+                for pfx, dhist, vhist in (
+                    ("ST", self.st_delta_hist, self.st_vol_hist),
+                    ("BO", self.bo_delta_hist, self.bo_vol_hist),
+                    ("GATE", self.gate_delta_hist, self.gate_vol_hist),
+                    ("OUR", self.our_delta_hist, self.our_vol_hist),
+                ):
+                    dhist.append(0.0)
+                    vhist.append(0.0)
+                    da = list(dhist)
+                    va = list(vhist)
+                    c1, c5, c15, v1 = float(sum(da[-60:])), float(sum(da[-300:])), float(sum(da)), float(sum(va))
+                    d_pad[f"{pfx}_trade_vol"] = 0.0
+                    d_pad[f"{pfx}_buy_vol"] = 0.0
+                    d_pad[f"{pfx}_sell_vol"] = 0.0
+                    d_pad[f"{pfx}_trade_count"] = 0.0
+                    d_pad[f"{pfx}_delta_vol"] = 0.0
+                    d_pad[f"{pfx}_cvd_1m"] = c1
+                    d_pad[f"{pfx}_cvd_5m"] = c5
+                    d_pad[f"{pfx}_cvd_15m"] = c15
+                    d_pad[f"{pfx}_trade_imbalance_1m"] = c1 / v1 if v1 > 0 else 0.0
+                self._append_row_buffers(d_pad)
+
         d = dict(self.raw_rows[-1])
-        d["_ts"] = pd.Timestamp(now_utc)
+        d["_ts"] = pd.Timestamp(now_s, unit="s", tz="UTC")
         d["_l2_cleaned"] = 0.0
 
         # 1. Полный 50-уровневый стакан ST из горячего CSV + свежий BBO из REST
@@ -685,14 +752,20 @@ class LiveFeatureStreamer:
                 q_s = 100.0 / (float(d["ST_eff_sell_vwap_100"]) * 0.999)
                 d["q_prl_accum_gain_100usd"] = q_b - q_s
 
+        if now_s <= prev_s and len(self.raw_rows) > 0:
+            self.raw_rows.pop()
+            self.compact_rows.pop()
+        self._last_step_sec = max(prev_s, now_s)
         self._append_row_buffers(d)
 
-        # 3. Векторный расчет банка фильтров W=[5, 20, 60, 300]с на окне буфера
+        # 3. Векторный расчет банка фильтров W=[5, 20, 60, 300]с на окне буфера (последние 640с достаточно для каскада 300+300с)
         df_win = self._compute_window_features()
         out_last = df_win.iloc[-1:].fillna(0.0).reset_index(drop=True)
-        extra_l2_11_50 = {k: float(d.get(k, 0.0) or 0.0) for k in self._DROP_L2_11_50 if k not in out_last.columns}
-        if extra_l2_11_50:
-            out_last = pd.concat([out_last, pd.DataFrame([extra_l2_11_50])], axis=1)
+        extra_l2 = {k_l2: float(d.get(k_l2, 0.0) or 0.0) for k_l2 in self._DROP_L2_11_50 if k_l2 not in out_last.columns}
+        if extra_l2:
+            row_dict = out_last.iloc[0].to_dict()
+            row_dict.update(extra_l2)
+            out_last = pd.DataFrame([row_dict])
         return out_last
 
     _DROP_L2_11_50 = frozenset(
@@ -704,7 +777,7 @@ class LiveFeatureStreamer:
     )
 
     def _compute_window_features(self) -> pd.DataFrame:
-        df_win = pd.DataFrame(list(self.compact_rows))
+        df_win = pd.DataFrame(list(self.compact_rows)[-640:])
         df_win = df_win.set_index("_ts")
         ssb_saved = df_win["onchain_seconds_since_block"].copy() if "onchain_seconds_since_block" in df_win.columns else None
         if "ST_mid_price" in df_win.columns:

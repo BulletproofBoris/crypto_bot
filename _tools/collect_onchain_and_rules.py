@@ -52,7 +52,6 @@ except ImportError:
         SAFETRADE_PROXY = os.environ.get("SAFETRADE_PROXY", "")
 
 PRL_ONCHAIN_CSV = os.path.join(ONCHAIN_DIR, "prl_onchain.csv")
-QUANTUS_ONCHAIN_CSV = os.path.join(ONCHAIN_DIR, "quantus_onchain.csv")
 RULES_JSON = os.path.join(METADATA_DIR, "exchange_rules.json")
 RULES_HISTORY_CSV = os.path.join(METADATA_DIR, "exchange_rules_history.csv")
 
@@ -62,12 +61,6 @@ PRL_ONCHAIN_COLS = [
     "transfer_volume_prl", "max_tx_prl", "whale_tx_count_5k",
     "whale_volume_5k", "whale_tx_count_25k", "whale_volume_25k",
     "unique_receivers", "miner_pool", "miner_address"
-]
-
-QUANTUS_ONCHAIN_COLS = [
-    "timestamp", "block_height", "circulating_supply", "total_supply",
-    "total_miners", "total_accounts", "total_transfers",
-    "recent_tx_count_5m", "recent_vol_qtc_5m", "recent_whale_vol_qtc_5m"
 ]
 
 def init_csv_files():
@@ -93,24 +86,7 @@ def init_csv_files():
                     csv.writer(f).writerows(upgraded_rows)
         except Exception as e:
             logger.warning(f"Не удалось обновить заголовок {PRL_ONCHAIN_CSV}: {e}")
-            
-    if not os.path.exists(QUANTUS_ONCHAIN_CSV):
-        with open(QUANTUS_ONCHAIN_CSV, "w", newline="") as f:
-            csv.writer(f).writerow(QUANTUS_ONCHAIN_COLS)
-    else:
-        try:
-            with open(QUANTUS_ONCHAIN_CSV, "r", encoding="utf-8", errors="ignore") as f:
-                first_line = f.readline().strip()
-                if first_line and len(first_line.split(",")) < len(QUANTUS_ONCHAIN_COLS):
-                    rest = f.read()
-                    tmp_path = QUANTUS_ONCHAIN_CSV + ".hdr_tmp"
-                    with open(tmp_path, "w", encoding="utf-8", newline="") as out_f:
-                        out_f.write(",".join(QUANTUS_ONCHAIN_COLS) + "\n")
-                        out_f.write(rest)
-                    os.replace(tmp_path, QUANTUS_ONCHAIN_CSV)
-        except Exception as e:
-            logger.warning(f"Не удалось обновить заголовок {QUANTUS_ONCHAIN_CSV}: {e}")
-            
+
     if not os.path.exists(RULES_HISTORY_CSV):
         with open(RULES_HISTORY_CSV, "w", newline="") as f:
             csv.writer(f).writerow([
@@ -406,63 +382,6 @@ def collect_prl_onchain():
                 return True
     except Exception as e:
         logger.error(f"Ошибка запроса Pearl onchain: {e}")
-    return False
-
-def collect_quantus_onchain():
-    """Опрашивает метрики сети Quantus и поток переводов через GraphQL sqm.quantus.com."""
-    try:
-        from datetime import timedelta
-        since_5m = (datetime.utcnow() - timedelta(minutes=5)).isoformat() + "+00:00"
-        query = f"""
-        query {{
-          chain_stats(limit: 1, order_by: {{id: desc}}) {{
-            block_height
-            circulating_supply
-            total_supply
-            total_miners
-            total_accounts
-            total_executed_transfers
-          }}
-          transfer(where: {{timestamp: {{_gte: "{since_5m}"}}}}, limit: 200, order_by: {{timestamp: desc}}) {{
-            amount
-          }}
-        }}
-        """
-        r = requests.post("https://sqm.quantus.com/v1/graphql", json={"query": query}, timeout=8)
-        if r.status_code == 200:
-            data = r.json().get("data", {})
-            stats_list = data.get("chain_stats", [])
-            txs_5m = data.get("transfer", []) or []
-            vols_qtc = []
-            for t in txs_5m:
-                try:
-                    vols_qtc.append(float(t.get("amount", 0)) / 1e8)
-                except Exception:
-                    pass
-            recent_tx_cnt = len(vols_qtc)
-            recent_vol = round(sum(vols_qtc), 4)
-            recent_whale_vol = round(sum(v for v in vols_qtc if v >= 10000.0), 4)
-            if stats_list:
-                s = stats_list[0]
-                ts = datetime.utcnow().isoformat() + "Z"
-                row = [
-                    ts,
-                    s.get("block_height"),
-                    s.get("circulating_supply"),
-                    s.get("total_supply"),
-                    s.get("total_miners"),
-                    s.get("total_accounts"),
-                    s.get("total_executed_transfers"),
-                    recent_tx_cnt,
-                    recent_vol,
-                    recent_whale_vol
-                ]
-                with open(QUANTUS_ONCHAIN_CSV, "a", newline="") as f:
-                    csv.writer(f).writerow(row)
-                logger.debug(f"Quantus onchain: height={s.get('block_height')}, tx_5m={recent_tx_cnt}")
-                return True
-    except Exception as e:
-        logger.error(f"Ошибка запроса Quantus onchain: {e}")
     return False
 
 

@@ -254,7 +254,7 @@ def ensure_directories():
     os.makedirs(HOT_VPS_DIR, exist_ok=True)
     os.makedirs(PROCESSED_DIR, exist_ok=True)
     os.makedirs(METADATA_DIR, exist_ok=True)
-    for c in ["prl", "quantus", "macro"]:
+    for c in ["prl", "macro"]:
         os.makedirs(os.path.join(PROCESSED_DIR, c), exist_ok=True)
 
 # ==============================================================================
@@ -391,16 +391,6 @@ def sync_gdrive():
                 time.sleep(2)
         if not success:
             logger.error(f"Не удалось скачать {fname} после 3 попыток.")
-
-    # Проверяем и подтягиваем legacy zip-бэкапы (PRL за 10-11 октября)
-    try:
-        try:
-            from _tools.extract_legacy_backups import process_legacy_backups
-        except ImportError:
-            from extract_legacy_backups import process_legacy_backups
-        process_legacy_backups()
-    except Exception as e:
-        logger.warning(f"Ошибка при обработке legacy бэкапов: {e}")
 
     logger.info(f"✅ Синхронизация Google Drive завершена (скачано новых архивов: {downloaded_count}).")
 
@@ -761,9 +751,8 @@ def load_dataset(key):
     Ключи:
       - 'safetrade_depth', 'safetrade_trades' (PRL)
       - 'bigone_depth', 'bigone_trades' (PRL)
-      - 'safetrade_quantus_depth', 'safetrade_quantus_trades' (Quantus)
-      - 'bigone_quantus_depth', 'bigone_quantus_trades' (Quantus / QTC)
-      - 'rhea_quantus_price' (Quantus on Rhea Finance / Near Intents)
+      - 'gate_depth', 'gate_trades' (PRL)
+      - 'ourbit_depth', 'ourbit_trades' (PRL)
       - 'binance_macro' (BTC/USDT + NEAR/USDT 1s snapshots)
     """
     path = os.path.join(PROCESSED_DIR, f"{key}.parquet")
@@ -806,7 +795,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-vps", action="store_true", help="Не скачивать горячие данные с VPS (только Google Drive).")
     parser.add_argument("--download-only", action="store_true", help="Только скачать свежие файлы с GDrive/VPS без сборки Parquet.")
     parser.add_argument("--build-only", action="store_true", help="Только собрать Parquet из локальных кэшей без обращения к сети.")
-    parser.add_argument("--coin", type=str, default=None, help="Фильтр по монетам (например, 'prl' или 'prl,quantus').")
+    parser.add_argument("--coin", type=str, default=None, help="Фильтр по монете (например, 'prl').")
     args = parser.parse_args()
 
     sync_and_process_all(include_vps=not args.no_vps, download_only=args.download_only, build_only=args.build_only, coin=args.coin)

@@ -10,17 +10,17 @@ from __future__ import annotations
 
 import math
 import os
-os.environ.setdefault('TRITON_CACHE_DIR', '/home/restorator/crypto_bot/scratch/.triton_cache')
-os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR', '/home/restorator/crypto_bot/scratch/.inductor_cache')
+os.environ.setdefault('TRITON_CACHE_DIR', '/tmp/crypto_bot_jit/.triton_cache')
+os.environ.setdefault('TORCHINDUCTOR_CACHE_DIR', '/tmp/crypto_bot_jit/.inductor_cache')
 os.environ.setdefault('TORCHINDUCTOR_COMPILE_THREADS', '1')
 os.environ.setdefault('PYTORCH_ALLOC_CONF', 'expandable_segments:True')
 
 import torch
 import torch.nn.functional as F
 
-MKT_DIM_ORDER3 = 112
+MKT_DIM_ORDER3 = 128
 AG_DIM_ORDER3 = 110
-TOTAL_DIM_ORDER3 = 222
+TOTAL_DIM_ORDER3 = 238
 
 MEM_DIM_ORDER3 = 64
 K_MODES_ORDER3 = 8
@@ -37,33 +37,133 @@ REG_IN_DIM_ORDER3 = 28 + K_MODES_ORDER3     # 36D per-slot features
 REG_H_DIM_ORDER3 = 64
 MAX_RES_BANDS_ORDER3 = 32
 RES_PHI_DIM_ORDER3 = 16
+M_KERN_ORDER3 = 32
+L110_STRAT_START = 24
+KERN_VOL_MODE_DIM_ORDER3 = 8
+KERN_RANK_ORDER3 = 6
+K_WHITE_ORDER3 = 96
+L500_LADDER_DIM_ORDER3 = 16
+KERN_STATE_DIM_ORDER3 = MKT_DIM_ORDER3 + MEM_DIM_ORDER3 + 8 + K_WHITE_ORDER3  # 128 + 64 + 8 + 96 = 296D полное изотропное состояние!
 TOKEN_REFILL_PER_SEC_ORDER3 = 1.2
 TOKEN_BUCKET_CAP_ORDER3 = 8.0
 
 
+def _eval_simplex_kernel_moe_3d(
+    gate_h0_g: torch.Tensor,
+    moe_h0_g: torch.Tensor,
+    z_state_g: torch.Tensor,
+    kern_alpha_g: torch.Tensor,
+    kern_p_g: torch.Tensor,
+    kern_proj_flat_g: torch.Tensor,
+    kern_bmu_g: torch.Tensor,
+    kern_u_g: torch.Tensor,
+    kern_slope_flat_g: torch.Tensor | None = None,
+    kern_vol_mode_g: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Строгое каноническое разбиение единицы на симплексе (Locally-Linear Simplex Mahalanobis–Subbotin Kernel-MoE, M=32):
+      log_p_h0(s) = gate_h0(s) - logsumexp(gate_h0(s)) + h0_shift,
+      y_k(s)      = A_k (z(s) - mu_k) in R^6,
+      ell_k(s)    = alpha_k - 0.5 * (|| y_k(s) ||_2^2)^{p_k},              k = 0..M_KERN-1,
+      w(s)        = Softmax([log_p_h0(s), ell(s)]) in Delta^{8 + M_KERN - 1},
+      u_k(s)      = u_{k,0} + tanh(y_k(s)) @ B_k,                          B_k in R^{6 x 60}.
+    При alpha_k=-100, B_k=0 и h0_shift=0 сохраняет 0.00e+00 побитовый паритет с L96 и L101!
+    """
+    G, M, _ = gate_h0_g.shape
+    log_p_h0 = gate_h0_g.float() - torch.logsumexp(gate_h0_g.float(), dim=-1, keepdim=True)
+    if kern_vol_mode_g is not None:
+        log_p_h0 = log_p_h0 + kern_vol_mode_g[:, :, 1:2].float()
+    proj_z = torch.bmm(z_state_g.float(), kern_proj_flat_g.float()).view(G, M, M_KERN_ORDER3, KERN_RANK_ORDER3)
+    diff_r = proj_z - kern_bmu_g.float()
+    d2_k = (diff_r * diff_r).sum(dim=-1)
+    p_pos = torch.clamp(kern_p_g.float(), min=0.25, max=6.0)
+    ell_k = kern_alpha_g.float() - 0.5 * torch.pow(d2_k + 1e-8, p_pos)
+    all_logits = torch.cat([log_p_h0, ell_k], dim=-1)
+    w_all = torch.softmax(all_logits, dim=-1)
+    w_kern = w_all[:, :, K_MODES_ORDER3:]
+    u_h0 = (w_all[:, :, :K_MODES_ORDER3].unsqueeze(-1) * moe_h0_g.float()).sum(dim=2)
+    u_kern = torch.bmm(w_kern, kern_u_g.float())
+    if kern_slope_flat_g is not None:
+        w_y_flat = (w_kern.unsqueeze(-1) * torch.tanh(diff_r)).reshape(G, M, M_KERN_ORDER3 * KERN_RANK_ORDER3)
+        u_kern = u_kern + torch.bmm(w_y_flat, kern_slope_flat_g.float())
+    u_orig = u_h0 + u_kern
+    g_orig = w_all[:, :, :K_MODES_ORDER3]
+    if kern_vol_mode_g is None or kern_vol_mode_g.shape[-1] < 3:
+        return u_orig, g_orig
+    is_l110 = (kern_vol_mode_g[:, :, 2:3].float() > 0.5) & (kern_vol_mode_g[:, :, 2:3].float() < 2.5)  # [G, 1, 1]
+    is_hyb = (kern_vol_mode_g[:, :, 2:3].float() > 2.5)  # [G, 1, 1]
+
+    # L110 / L111-Hyb Dual-Scale Simplex (без CPU sync внутри CUDA Graph!):
+    # 1) Тактический + вето симплекс (#00..#23 + h0)
+    tac_logits = torch.cat([log_p_h0, ell_k[:, :, :L110_STRAT_START]], dim=-1)
+    w_tac_all = torch.softmax(tac_logits, dim=-1)
+    w_h0_tac = w_tac_all[:, :, :K_MODES_ORDER3]
+    w_k_tac = w_tac_all[:, :, K_MODES_ORDER3:]
+    u_h0_tac = (w_h0_tac.unsqueeze(-1) * moe_h0_g.float()).sum(dim=2)
+    u_tac = u_h0_tac + torch.bmm(w_k_tac, kern_u_g[:, :L110_STRAT_START, :].float())
+    if kern_slope_flat_g is not None:
+        n_tac_r = L110_STRAT_START * KERN_RANK_ORDER3
+        wy_tac = (w_k_tac.unsqueeze(-1) * torch.tanh(diff_r[:, :, :L110_STRAT_START, :])).reshape(G, M, n_tac_r)
+        u_tac = u_tac + torch.bmm(wy_tac, kern_slope_flat_g[:, :n_tac_r, :].float())
+
+    # 2) Независимый стратегический симплекс (#24..#31 + нейтральный вакуум ell=0.0):
+    #    в L110 пишет в ch[20:24], а в L111-Hyb (mode=3.0) пишет в ch[26:30], сохраняя 100% 60D тактики L109R (включая pi_ask ch[13:25])!
+    zero_vac_s = torch.zeros((G, M, 1), dtype=torch.float32, device=ell_k.device)
+    str_logits = torch.cat([zero_vac_s, ell_k[:, :, L110_STRAT_START:]], dim=-1)
+    w_str_all = torch.softmax(str_logits, dim=-1)
+    w_k_str = w_str_all[:, :, 1:]
+    u_str = torch.bmm(w_k_str, kern_u_g[:, L110_STRAT_START:, :].float())
+    if kern_slope_flat_g is not None:
+        n_tac_r = L110_STRAT_START * KERN_RANK_ORDER3
+        n_str_r = (M_KERN_ORDER3 - L110_STRAT_START) * KERN_RANK_ORDER3
+        wy_str = (w_k_str.unsqueeze(-1) * torch.tanh(diff_r[:, :, L110_STRAT_START:, :])).reshape(G, M, n_str_r)
+        u_str = u_str + torch.bmm(wy_str, kern_slope_flat_g[:, n_tac_r:, :].float())
+
+    u_l110 = torch.cat([u_tac[:, :, :20], u_str[:, :, :4], u_tac[:, :, 24:]], dim=-1)
+    u_hyb = torch.cat([u_tac[:, :, :26], u_str[:, :, :4], u_tac[:, :, 30:]], dim=-1)
+    u_out = torch.where(is_hyb, u_hyb, torch.where(is_l110, u_l110, u_orig))
+    g_out = torch.where(is_hyb | is_l110, w_h0_tac, g_orig)
+    return u_out, g_out
+
+
 def _extract_resonant_phi_16d(mem_next_f: torch.Tensor, zm_f: torch.Tensor, inv_ratio_f: torch.Tensor) -> torch.Tensor:
     """
-    L95: Строго каузальный стационарный 16D спектрально-фазовый базис phi(s) для узкополосных High-Q резонаторов
-    (100% побитовый паритет GPU симулятора и CPU order3_live_bridge.py):
-      [0..7]  : 8 октавных частотных полос 64D SSM-памяти (~1s, 4s, 15s, 60s, 3m, 15m, 1h, 4h) * 3.0;
-      [8]     : rel_spread z (zm[0]);
-      [9]     : направленная альфа Order-1 60s+600s 0.5*(zm[36] + zm[73]);
-      [10]    : фаза макро-волны Wave Radar 30m (zm[62]);
-      [11]    : межбиржевой консенсус опережения Gate+Ourbit (zm[103]);
-      [12]    : поток агрессоров поводырей 60s CVD 0.5*(zm[98] + zm[101]);
-      [13]    : среднесрочная структура доходности 30m (zm[88]);
-      [14]    : аварийный краш-щит Order-2 max(zm[31], zm[81]);
-      [15]    : текущая доля инвентаря в портфеле inv_ratio [0..1.5].
+    L100: Каузальный стационарный 16D базис вторичных сигналов phi(s) с прямой подачей 6-биржевой воронки L98
+    (100% побитовый паритет Sim/Live и 0.00e+00 неизменность боевого L96 Slot#1 на осях [2, 8, 9, 13, 14, 15]):
+      [0]     : стационарный 94D Order-2 maker_edge + p_calm_80s (zm[124] + 0.5*zm[117], для R1);
+      [1]     : стационарный 94D Order-2 ask_sweep_5s + tail_skew_80s (zm[125] + 0.5*zm[116], для R7/R2);
+      [2]     : быстрая октава SSM-памяти (~15s) * 3.0 (неизменна для L96 Slot#1);
+      [3]     : стационарная 6-биржевая альфа L98 Order-1 60s+320s 0.5*(zm[112] + zm[113]);
+      [4]     : стационарная 6-биржевая альфа L98 Order-1 600s+1800s 0.5*(zm[114] + zm[115]) (IC +0.113!);
+      [5]     : макро-импульс BTC+NEAR 60s + стационарная волна L98 15m (zm[104] + 0.5*zm[106] + 0.5*zm[119], для R3);
+      [6]     : поведенческий дифференциал Order-2.5 + L98 carousel_240s ((zm[87] - zm[86]) + 0.4*zm[126], для R8);
+      [7]     : защитная стена L500 и дно 1h канала: wall_str - 0.6*wall_dist - 0.5*pos_1h (zm[111] - 0.6*zm[110] - 0.5*zm[69], для R5/R6);
+      [8]     : rel_spread z (zm[0], неизменна для L96 Slot#1);
+      [9]     : направленная альфа Order-1 60s+600s 0.5*(zm[36] + zm[73]) (неизменна для L96 Slot#1);
+      [10]    : стационарный радар волн L98: 0.6*ret_1800s + 0.5*launch_30m - 0.4*top_15m (0.6*zm[120] + 0.5*zm[122] - 0.4*zm[123], для R4/R6);
+      [11]    : межбиржевой консенсус опережения Gate+Ourbit (zm[103], для R2);
+      [12]    : поток агрессоров поводырей 60s CVD 0.5*(zm[98] + zm[101], для R2/R3);
+      [13]    : среднесрочная структура доходности 30m (zm[88], неизменна для L96 Slot#1);
+      [14]    : аварийный краш/трэп-щит Order-2/2.5 max(zm[31], zm[81], zm[79], zm[86]) (неизменна для L96 Slot#1);
+      [15]    : текущая доля инвентаря в портфеле inv_ratio [0..1.5] (неизменна для L96 Slot#1).
     """
     mf = mem_next_f.float()
     zf = zm_f.float()
     ir = inv_ratio_f.float()
     phi_oct = mf.reshape(*mf.shape[:-1], 8, 8).mean(dim=-1) * 3.0
-    phi_mkt = torch.stack(
+    return torch.stack(
         [
+            zf[..., 124] + 0.5 * zf[..., 117],
+            zf[..., 125] + 0.5 * zf[..., 116],
+            phi_oct[..., 2],
+            0.5 * (zf[..., 112] + zf[..., 113]),
+            0.5 * (zf[..., 114] + zf[..., 115]),
+            zf[..., 104] + 0.5 * zf[..., 106] + 0.5 * zf[..., 119],
+            (zf[..., 87] - zf[..., 86]) + 0.4 * zf[..., 126],
+            zf[..., 111] - 0.6 * zf[..., 110] - 0.5 * zf[..., 69],
             zf[..., 0],
             0.5 * (zf[..., 36] + zf[..., 73]),
-            zf[..., 62],
+            0.6 * zf[..., 120] + 0.5 * zf[..., 122] - 0.4 * zf[..., 123],
             zf[..., 103],
             0.5 * (zf[..., 98] + zf[..., 101]),
             zf[..., 88],
@@ -72,7 +172,6 @@ def _extract_resonant_phi_16d(mem_next_f: torch.Tensor, zm_f: torch.Tensor, inv_
         ],
         dim=-1,
     )
-    return torch.cat([phi_oct, phi_mkt], dim=-1)
 
 
 def _apply_resonant_bank_3d(
@@ -83,16 +182,22 @@ def _apply_resonant_bank_3d(
     res_du_g: torch.Tensor,
     h0_exp0_g: torch.Tensor,
     res_p_g: torch.Tensor | None = None,
+    res_phi_mean_g: torch.Tensor | None = None,
+    res_phi_proj_g: torch.Tensor | None = None,
+    post_sell_cool_g: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    Узкополосный аддитивный банк подпространственных резонаторов Гаусса / Баттерворта в нуль-пространстве H_0:
-      null_gate(s) = sigmoid(-2.0 * (H_0_exp0(s) + 8.0)),
-      d2_k(s)      = 0.5 * sum_d (q_{k,d} * (phi_d(s) - c_{k,d}))^2,   q_{k,d} >= 0.0 (0.0 = ось прозрачна!),
-      env_k(s)     = exp(-d2_k) при p_k <= 0.05, иначе 1 / (1 + d2_k^{p_k}) (плоская вершина Баттерворта!),
-      delta_u(s)   = sum_k null_gate(s) * A_k * env_k(s) * du_k.
+    Узкополосный аддитивный банк подпространственных резонаторов Гаусса / Баттерворта в нуль-пространстве H_0
+    с вентилем послекаскадного остывания post_sell_cool_g (>1800с) для новых входных слотов k >= 2
+    (слоты 0..1 и выходные слоты с c[15] >= 0.05 получают множитель 1.0 -> 0.00e+00 паритет с L96!):
     """
+    phi_f = phi_g.float()
+    if res_phi_mean_g is not None:
+        phi_f = phi_f - res_phi_mean_g.float()
+    if res_phi_proj_g is not None:
+        phi_f = torch.bmm(phi_f, res_phi_proj_g.float())
     null_gate = torch.sigmoid(-2.0 * (h0_exp0_g.float() + 8.0))              # [G, M, 1]
-    diff = phi_g.float().unsqueeze(-2) - res_center_g.float().unsqueeze(1)  # [G, M, 32, 16]
+    diff = phi_f.unsqueeze(-2) - res_center_g.float().unsqueeze(1)          # [G, M, 32, 16]
     q_eff = torch.clamp(res_q_g.float(), min=0.0, max=12.0).unsqueeze(1)    # [G, 1, 32, 16]
     d2 = torch.clamp(0.5 * torch.sum((diff * q_eff) * (diff * q_eff), dim=-1), min=0.0, max=40.0)  # [G, M, 32]
     env_gauss = torch.exp(-d2)
@@ -105,6 +210,10 @@ def _apply_resonant_bank_3d(
         env = env_gauss
     amp_eff = torch.clamp(res_amp_g.float(), min=0.0, max=1.50)             # [G, 1, 32]
     gamma = (null_gate * amp_eff) * env                                     # [G, M, 32]
+    if post_sell_cool_g is not None:
+        slot_idx = torch.arange(gamma.shape[-1], device=gamma.device).view(1, 1, -1)
+        is_sec_entry = (slot_idx >= 2) & (res_center_g[..., 15].unsqueeze(1) < 0.05)
+        gamma = torch.where(is_sec_entry, gamma * post_sell_cool_g.float(), gamma)
     return torch.bmm(gamma, res_du_g.float())                               # [G, M, 60]
 
 
@@ -187,6 +296,16 @@ def _scale_mkt_44d(z_mkt: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
         zm[..., 96:110] = zm[..., 96:110] * 1.8
         zm[..., 110] = (zm[..., 110] - 0.50) * 2.0
         zm[..., 111] = (zm[..., 111] - 0.35) * 2.5
+    if zm.shape[-1] >= 128:
+        # Signal Stack v9 (L100 Stationary 6-Venue Funnel L98: Order-1 425f + Wave 6D + Order-2 94D):
+        zm[..., 112:116] = zm[..., 112:116] * 2.0
+        zm[..., 116] = zm[..., 116] * 1.5
+        zm[..., 117] = (zm[..., 117] - 0.55) * 3.0
+        zm[..., 118:122] = zm[..., 118:122] * 2.2
+        zm[..., 122] = (zm[..., 122] - 0.22) * 3.2
+        zm[..., 123] = (zm[..., 123] - 0.14) * 3.5
+        zm[..., 124] = zm[..., 124] * 2.5
+        zm[..., 125:128] = (zm[..., 125:128] - 0.35) * 2.5
     return zm.to(dt)
 
 
@@ -216,6 +335,57 @@ def _lookup_sparse_ask_lob_q(a_p10_1w: torch.Tensor, a_q10_1w: torch.Tensor, px_
     mq = torch.gather(a_q10_1w, 1, idx)
     matched = torch.abs(mp - px_wes) < (0.45 * tick_size)
     return torch.where(matched, mq, torch.zeros_like(mq)).view(-1, S)
+
+
+def _l500_vol_to_drop_pct_bid(cb7_w: torch.Tensor, target_vol_ns: torch.Tensor, W: int, E: int, S: int) -> torch.Tensor:
+    """
+    Точное безветвевое обращение кривой кумулятивного объёма L500 Bid: V_target [N, S] -> drop_pct [N, S] in [0, 0.10].
+    Использует телескопическую сумму по 7 интервалам [0%, 0.5%, 1%, 2%, 3%, 4%, 6%, 10%] (0.00e+00 GPU == CPU!).
+    """
+    cb_mono = torch.cummax(torch.clamp(cb7_w.float(), min=0.0), dim=-1).values  # [W, 7]
+    v_kn = torch.cat([torch.zeros((W, 1), dtype=torch.float32, device=cb7_w.device), cb_mono], dim=-1)  # [W, 8]
+    v_lo = v_kn[:, :-1].unsqueeze(1).expand(W, E * S, 7)
+    v_hi = v_kn[:, 1:].unsqueeze(1).expand(W, E * S, 7)
+    d_w = cb7_w.new_tensor([0.005, 0.005, 0.010, 0.010, 0.010, 0.020, 0.040], dtype=torch.float32).view(1, 1, 7)
+    tv = target_vol_ns.float().view(W, E * S, 1)
+    frac = torch.clamp((tv - v_lo) / torch.clamp(v_hi - v_lo, min=1.0), 0.0, 1.0)
+    return (frac * d_w).sum(dim=-1).view(-1, S)
+
+
+def _l500_drop_pct_to_vol_bid(cb7_w: torch.Tensor, drop_pct_ns: torch.Tensor, W: int, E: int, S: int) -> torch.Tensor:
+    """Прямая кусочно-линейная интерполяция кумулятивного объёма L500 Bid впереди ценового отступа drop_pct [N, S]."""
+    cb_mono = torch.cummax(torch.clamp(cb7_w.float(), min=0.0), dim=-1).values  # [W, 7]
+    v_kn = torch.cat([torch.zeros((W, 1), dtype=torch.float32, device=cb7_w.device), cb_mono], dim=-1)
+    dv = (v_kn[:, 1:] - v_kn[:, :-1]).unsqueeze(1).expand(W, E * S, 7)
+    d_lo = cb7_w.new_tensor([0.000, 0.005, 0.010, 0.020, 0.030, 0.040, 0.060], dtype=torch.float32).view(1, 1, 7)
+    d_span = cb7_w.new_tensor([0.005, 0.005, 0.010, 0.010, 0.010, 0.020, 0.040], dtype=torch.float32).view(1, 1, 7)
+    dp = torch.clamp(drop_pct_ns.float(), 0.0, 0.10).view(W, E * S, 1)
+    frac = torch.clamp((dp - d_lo) / d_span, 0.0, 1.0)
+    return (frac * dv).sum(dim=-1).view(-1, S)
+
+
+def _l500_vol_to_rise_pct_ask(ca5_w: torch.Tensor, target_vol_ns: torch.Tensor, W: int, E: int, S: int) -> torch.Tensor:
+    """Точное безветвевое обращение кривой кумулятивного объёма L500 Ask: V_target [N, S] -> rise_pct [N, S] in [0, 0.05]."""
+    ca_mono = torch.cummax(torch.clamp(ca5_w.float(), min=0.0), dim=-1).values  # [W, 5]
+    v_kn = torch.cat([torch.zeros((W, 1), dtype=torch.float32, device=ca5_w.device), ca_mono], dim=-1)  # [W, 6]
+    v_lo = v_kn[:, :-1].unsqueeze(1).expand(W, E * S, 5)
+    v_hi = v_kn[:, 1:].unsqueeze(1).expand(W, E * S, 5)
+    d_w = ca5_w.new_tensor([0.005, 0.005, 0.010, 0.010, 0.020], dtype=torch.float32).view(1, 1, 5)
+    tv = target_vol_ns.float().view(W, E * S, 1)
+    frac = torch.clamp((tv - v_lo) / torch.clamp(v_hi - v_lo, min=1.0), 0.0, 1.0)
+    return (frac * d_w).sum(dim=-1).view(-1, S)
+
+
+def _l500_rise_pct_to_vol_ask(ca5_w: torch.Tensor, rise_pct_ns: torch.Tensor, W: int, E: int, S: int) -> torch.Tensor:
+    """Прямая кусочно-линейная интерполяция кумулятивного объёма L500 Ask внутри отступа rise_pct [N, S]."""
+    ca_mono = torch.cummax(torch.clamp(ca5_w.float(), min=0.0), dim=-1).values  # [W, 5]
+    v_kn = torch.cat([torch.zeros((W, 1), dtype=torch.float32, device=ca5_w.device), ca_mono], dim=-1)
+    dv = (v_kn[:, 1:] - v_kn[:, :-1]).unsqueeze(1).expand(W, E * S, 5)
+    d_lo = ca5_w.new_tensor([0.000, 0.005, 0.010, 0.020, 0.030], dtype=torch.float32).view(1, 1, 5)
+    d_span = ca5_w.new_tensor([0.005, 0.005, 0.010, 0.010, 0.020], dtype=torch.float32).view(1, 1, 5)
+    rp = torch.clamp(rise_pct_ns.float(), 0.0, 0.05).view(W, E * S, 1)
+    frac = torch.clamp((rp - d_lo) / d_span, 0.0, 1.0)
+    return (frac * dv).sum(dim=-1).view(-1, S)
 
 
 
@@ -273,6 +443,17 @@ def _order3_clean_tick_step(
     res_q_g: torch.Tensor,
     res_du_g: torch.Tensor,
     res_p_g: torch.Tensor,
+    res_phi_mean_g: torch.Tensor,
+    res_phi_proj_g: torch.Tensor,
+    kern_alpha_g: torch.Tensor,
+    kern_p_g: torch.Tensor,
+    kern_proj_flat_g: torch.Tensor,
+    kern_bmu_g: torch.Tensor,
+    kern_u_g: torch.Tensor,
+    kern_slope_flat_g: torch.Tensor,
+    kern_vol_mode_g: torch.Tensor,
+    fk96_w0: torch.Tensor,
+    l500_w0: torch.Tensor,
     echelon_k01: torch.Tensor,
     budget: torch.Tensor,
     mem_h: torch.Tensor,
@@ -366,9 +547,22 @@ def _order3_clean_tick_step(
     unreserved_cash_now = torch.clamp(cash - res_cash_now, min=0.0)
     free_cash_ratio = torch.clamp(unreserved_cash_now / tot_eq, 0.0, 1.0)
 
+    kvm_dim = kern_vol_mode_g.shape[-1]
+    if kvm_dim >= KERN_VOL_MODE_DIM_ORDER3:
+        kvm_n = kern_vol_mode_g[:, :, :KERN_VOL_MODE_DIM_ORDER3].float().expand(G, W * B, KERN_VOL_MODE_DIM_ORDER3).view(G, W, B, KERN_VOL_MODE_DIM_ORDER3).permute(1, 0, 2, 3).reshape(N, KERN_VOL_MODE_DIM_ORDER3)
+    else:
+        kvm_raw = kern_vol_mode_g.float().expand(G, W * B, kvm_dim).view(G, W, B, kvm_dim).permute(1, 0, 2, 3).reshape(N, kvm_dim)
+        kvm_n = torch.cat([kvm_raw, torch.zeros((N, KERN_VOL_MODE_DIM_ORDER3 - kvm_dim), dtype=torch.float32, device=b1.device)], dim=-1)
+    is_l110_n = (kvm_n[:, 2] > 0.5) & (kvm_n[:, 2] < 2.5)
+    is_l110_2d = is_l110_n.unsqueeze(1)
+    is_l111_n = (kvm_n[:, 2] > 1.5) & (kvm_n[:, 2] < 2.5)
+    is_l111_2d = is_l111_n.unsqueeze(1)
+    is_hyb_n = kvm_n[:, 2] > 2.5
+    is_hyb_2d = is_hyb_n.unsqueeze(1)
+
     eff_pos_scale = torch.clamp(pos_ratio / 0.25, 0.15, 1.0)
     net_pos_ret = ((b1 - avg_entry) / torch.clamp(avg_entry, min=tick_size)) - 2.0 * maker_fee
-    unr_pct = torch.where(has_p, net_pos_ret * 25.0 * eff_pos_scale, torch.zeros_like(has_pos))
+    unr_pct = torch.where(has_p & (~is_l110_n), net_pos_ret * 25.0 * eff_pos_scale, torch.zeros_like(has_pos))
     hold_ratio = torch.where(has_p, torch.clamp((s_cur_f - entry_s.float()) / 300.0, 0.0, 2.0) * eff_pos_scale, torch.zeros_like(has_pos))
 
     vis_b_lvl_q0 = _lookup_sparse_bid_lob_q(b_p10_1w, b_q10_raw_1w, bid_px, W, E, S, tick_size)
@@ -422,7 +616,7 @@ def _order3_clean_tick_step(
     pos_tape = torch.clamp(pos_qty / roll_buy_n, 0.0, 10.0) / 5.0
     low_tr_ratio = torch.where(has_p, torch.clamp(low_tranche_qty / torch.clamp(pos_qty, min=1e-6), 0.0, 1.0), torch.zeros_like(has_pos))
     net_lifo_ret = ((b1 - min_buy_px) / torch.clamp(min_buy_px, min=tick_size)) - 2.0 * maker_fee
-    lifo_edge_pct = torch.where(has_p, torch.clamp(net_lifo_ret * 30.0, -2.5, 2.5), torch.zeros_like(has_pos))
+    lifo_edge_pct = torch.where(has_p & (~is_l110_n), torch.clamp(net_lifo_ret * 30.0, -2.5, 2.5), torch.zeros_like(has_pos))
     multi_6d = torch.stack([bud_l1, cash_l1, pos_l1_ask, pos_tape, low_tr_ratio, lifo_edge_pct], dim=-1).to(dt)
 
     b_slot_12 = torch.clamp((bid_qty * b1.unsqueeze(1)) / torch.clamp(budget.unsqueeze(1), min=25.0), 0.0, 1.0).to(dt)
@@ -510,12 +704,16 @@ def _order3_clean_tick_step(
     moe_up_act = F.silu(moe_up_raw[:, :, :, :MOE_MLP_H_ORDER3]) * (2.0 * torch.sigmoid(moe_up_raw[:, :, :, MOE_MLP_H_ORDER3:]))
     moe_mlp_g = torch.matmul(moe_up_act.permute(0, 2, 1, 3), w_moe_dn_g).permute(0, 2, 1, 3).float()
     moe_all_g = moe_lin_g + moe_mlp_g
-    strat_inst_g = (g_mode_g.unsqueeze(-1) * moe_all_g).sum(dim=2)  # [G, M, 60]
-    # L95: Аддитивный узкополосный эквалайзер High-Q Resonant Bank в ортогональном нуль-пространстве H_0:
     mkt_gm = mkt_w0.unsqueeze(0).unsqueeze(2).expand(G, W, B, MKT_DIM_ORDER3).reshape(G, M, MKT_DIM_ORDER3)
+    fk96_gm = fk96_w0.unsqueeze(0).unsqueeze(2).expand(G, W, B, K_WHITE_ORDER3).reshape(G, M, K_WHITE_ORDER3)
+    z_state_g = torch.cat([mkt_gm.float(), mem_next_g.float(), acct_g.float(), fk96_gm.float()], dim=-1)  # [G, M, 296]
+    strat_inst_g, g_mode_g = _eval_simplex_kernel_moe_3d(
+        gate_next_g, moe_all_g, z_state_g, kern_alpha_g, kern_p_g, kern_proj_flat_g, kern_bmu_g, kern_u_g, kern_slope_flat_g, kern_vol_mode_g
+    )
+    # Обратная совместимость со старыми чекпоинтами (при res_amp == 0 прибавляет ровно 0.0):
     phi_16_g = _extract_resonant_phi_16d(mem_next_g, mkt_gm, acct_g[:, :, 1])
     strat_inst_g = strat_inst_g + _apply_resonant_bank_3d(
-        phi_16_g, res_amp_g, res_center_g, res_q_g, res_du_g, strat_inst_g[:, :, 0:1], res_p_g
+        phi_16_g, res_amp_g, res_center_g, res_q_g, res_du_g, strat_inst_g[:, :, 0:1], res_p_g, res_phi_mean_g, res_phi_proj_g
     )
     strat_inst = strat_inst_g.view(G, W, B, EXPERT_OUT_DIM_ORDER3).permute(1, 0, 2, 3).reshape(N, EXPERT_OUT_DIM_ORDER3)
 
@@ -527,9 +725,12 @@ def _order3_clean_tick_step(
     strat_raw = torch.cat(
         [
             bid_blend[:, 0:13],     # [0..12] exp_bid + bid_dist
-            ask_blend[:, 13:25],    # [13..24] ask_dist
+            ask_blend[:, 13:20],    # [13..19] ask_dist
+            torch.where(is_l110_2d, strat_inst[:, 20:24], ask_blend[:, 20:24]),  # [20..23] L110 strat (delta*, W_pct, drift, conf)
+            ask_blend[:, 24:25],    # [24] ask_dist_11
             strat_inst[:, 25:26],   # [25] u_taker (мгновенный!)
-            bid_blend[:, 26:35],    # [26..34] reg ctx + tau_b
+            torch.where(is_hyb_2d, strat_inst[:, 26:30], bid_blend[:, 26:30]),  # [26..29] L111-Hyb strat (shift, span, bear_unw, conf)
+            bid_blend[:, 30:35],    # [30..34] reg ctx_a + tau_b
             ask_blend[:, 35:36],    # [35] tau_a
             strat_inst[:, 36:37],   # [36] max_slip (мгновенный!)
             bid_blend[:, 37:41],    # [37..40] inside_b, retreat_b, span_b, gamma_b
@@ -575,7 +776,13 @@ def _order3_clean_tick_step(
     pi_bid = _fanned_slot_softmax(logits_b_12, tau_b, max_share_b, floor=0.005)
     pi_ask = _fanned_slot_softmax(strat_raw[:, 13:25], tau_a, max_share_a, floor=0.005)
     # 2. Непрерывный эндогенный Taker-вентиль БЕЗ карательного сноса обеспеченных Ask-очередей при частичном хеджировании:
+    s_hyb_shift = 0.035 * torch.tanh(strat_raw[:, 26])
+    s_hyb_span = torch.exp(0.65 * torch.tanh(strat_raw[:, 27]))
+    s_hyb_unw = torch.sigmoid(strat_raw[:, 28] - 2.4)
+    s_hyb_conf = torch.sigmoid(strat_raw[:, 29] + 3.2)
+    s_hyb_tk_em = torch.tanh(F.relu(strat_raw[:, 28] - 3.8))
     u_taker = torch.tanh(F.relu(strat_raw[:, 25]))
+    u_taker = torch.where(is_hyb_n, torch.maximum(u_taker, s_hyb_tk_em), u_taker)
     max_slip_pct = 0.005 + 0.145 * torch.sigmoid(strat_raw[:, 36])
     raw_sell_q = pos_qty * u_taker
     is_taker = (raw_sell_q >= 2.0) & (api_tokens >= 1.0)
@@ -671,6 +878,23 @@ def _order3_clean_tick_step(
     micro_step_in = torch.minimum(spread_room, torch.full_like(spread_room, 2.0 * tick_size)) * eff_micro_s
     eff_inside_k = torch.minimum(spread_room.unsqueeze(1), inside_b.unsqueeze(1) + ech0_m * micro_step_in.unsqueeze(1))
     raw_t_bid = (b1.unsqueeze(1) + eff_inside_k - eff_retreat_k) - span_b_usd.unsqueeze(1) * curve_b
+
+    # L103 Volume-Space Quoting: целевой отступ в единицах реального потока продаж ленты -> обращение реальной кривой L500!
+    vol_q_w = torch.clamp(
+        kern_vol_mode_g[:, :, 0:1].float().expand(G, W * B, 1).view(G, W, B, 1).permute(1, 0, 2, 3).reshape(N, 1),
+        0.0,
+        1.0,
+    )
+    has_l500 = (l500_w0[:, 6].float() > 1.0).unsqueeze(1).expand(W, E).reshape(N, 1).float()
+    eff_vq_w = vol_q_w * has_l500
+    sell_1h_n = torch.clamp(l500_w0[:, 14].float(), min=500.0).unsqueeze(1).expand(W, E).reshape(N)
+    v_front_b = sell_1h_n * (0.12 * torch.square(torch.sigmoid(strat_raw[:, 38]))) * (1.0 - sniper_front)
+    v_span_b = sell_1h_n * (0.004 + 0.30 * torch.sigmoid(strat_raw[:, 39]))
+    v_targ_b = v_front_b.unsqueeze(1) * (1.0 - ech0_m * eff_micro_s.unsqueeze(1)) + v_span_b.unsqueeze(1) * curve_b
+    drop_vol_pct = _l500_vol_to_drop_pct_bid(l500_w0[:, 0:7], v_targ_b, W, E, S)
+    vol_t_bid = (b1.unsqueeze(1) + eff_inside_k) * (1.0 - drop_vol_pct)
+    raw_t_bid = (1.0 - eff_vq_w) * raw_t_bid + eff_vq_w * vol_t_bid
+
     # T0.6: Якорь рециклинга [56] — потолок откупа ниже last_sell_px после продажи всплеска (Mode F, 0.00e+00 при b2=-12):
     sell_age_s = torch.clamp(s_cur_f - last_sell_s.float(), min=0.0)
     has_rec_anc = (last_sell_px > 1e-4) & (sell_age_s < 3600.0)
@@ -714,16 +938,119 @@ def _order3_clean_tick_step(
     min_maker_ask = (b1 + tick_size).unsqueeze(1)
     curve_a = torch.pow(echelon_k01.unsqueeze(0), gamma_a.unsqueeze(1))
     raw_t_ask = anchor_base_a_k + span_a_usd.unsqueeze(1) * curve_a
+    buy_1h_n = torch.clamp(l500_w0[:, 15].float(), min=300.0).unsqueeze(1).expand(W, E).reshape(N)
+    v_span_a = buy_1h_n * (0.004 + 0.30 * torch.sigmoid(strat_raw[:, 39] + 0.5 * z42 + strat_raw[:, 45]))
+    rise_vol_pct = _l500_vol_to_rise_pct_ask(l500_w0[:, 7:12], v_span_a.unsqueeze(1) * curve_a, W, E, S)
+    vol_t_ask = anchor_base_a_k * (1.0 + rise_vol_pct)
+    raw_t_ask = (1.0 - eff_vq_w) * raw_t_ask + eff_vq_w * vol_t_ask
     t_ask_px = torch.maximum(min_maker_ask, torch.round(raw_t_ask / tick_size) * tick_size)
 
     val_pred_now = torch.zeros_like(b1)
-
     tot_bud_eff = torch.maximum(budget, cash + pos_qty * b1)
+
+    # L110: Якорная цена P* + двухопорная ёмкость C(t) + гладкий градиент 12x12 в L500 VolSpace (0.00e+00 при l110_w == 0)
+    mid_now = 0.5 * (b1 + a1)
+    p_star = mid_now * (1.0 + 0.04 * torch.tanh(strat_raw[:, 20]))
+    w_pct = 0.0030 + 0.0570 * torch.sigmoid(strat_raw[:, 21])
+    drift_s = torch.tanh(strat_raw[:, 22])
+    conf_s = torch.sigmoid(strat_raw[:, 23] + 1.1)
+    kap_fl = 0.05 + 0.95 * torch.sigmoid(kvm_n[:, 3])
+    kap_bk = 0.05 + 0.95 * torch.sigmoid(kvm_n[:, 4])
+    sk_gain = 0.15 + 1.35 * torch.sigmoid(kvm_n[:, 5])
+    dq_gain = 0.10 + 0.38 * torch.sigmoid(kvm_n[:, 6])
+    min_hsp = 2.2 * maker_fee + 0.0080 * torch.sigmoid(kvm_n[:, 7])
+    flow_1h = torch.minimum(sell_1h_n, buy_1h_n)
+    dep_b_w = _l500_drop_pct_to_vol_bid(l500_w0[:, 0:7], w_pct.unsqueeze(1), W, E, 1).squeeze(1)
+    dep_a_w = _l500_rise_pct_to_vol_ask(l500_w0[:, 7:12], w_pct.unsqueeze(1), W, E, 1).squeeze(1)
+    dep_w = torch.where(has_l500.squeeze(1) > 0.5, torch.clamp(torch.minimum(dep_b_w, dep_a_w), min=200.0), flow_1h)
+    a_cap = torch.clamp((mid_now * torch.minimum(kap_fl * flow_1h, kap_bk * dep_w)) / torch.clamp(tot_bud_eff, min=25.0), 0.0, 1.0) * conf_s
+    # L111 (kvm[2] > 1.5): структурная 4%-глубина стакана (не схлопывает ёмкость на пустом широком спреде!) + полуспред от 1.25*fee:
+    dep_4b = torch.clamp(l500_w0[:, 5].float(), min=300.0).unsqueeze(1).expand(W, E).reshape(N)
+    dep_3a = torch.clamp(l500_w0[:, 10].float(), min=300.0).unsqueeze(1).expand(W, E).reshape(N)
+    struct_dep_111 = torch.where(has_l500.squeeze(1) > 0.5, 0.5 * (dep_4b + dep_3a), flow_1h)
+    kap_fl_111 = 0.05 + 1.45 * torch.sigmoid(kvm_n[:, 3])
+    kap_bk_111 = 0.10 + 1.90 * torch.sigmoid(kvm_n[:, 4])
+    a_cap_111 = torch.clamp((mid_now * torch.minimum(kap_fl_111 * flow_1h, kap_bk_111 * torch.maximum(struct_dep_111, 0.25 * flow_1h))) / torch.clamp(tot_bud_eff, min=25.0), 0.0, 1.0) * conf_s
+    a_cap = torch.where(is_l111_n, a_cap_111, a_cap)
+    min_hsp_111 = 1.25 * maker_fee + 0.0115 * torch.sigmoid(kvm_n[:, 7])
+    min_hsp = torch.where(is_l111_n, min_hsp_111, min_hsp)
+    dq_gain = torch.where(is_l111_n, 0.15 + 1.15 * torch.sigmoid(kvm_n[:, 6]), dq_gain)
+    inv_targ_110 = torch.where(is_l111_n, torch.clamp(0.50 + dq_gain * drift_s, 0.04, 0.96), torch.clamp(0.50 + dq_gain * drift_s, 0.10, 0.90))
+    exp_bid_frac = torch.where(is_l110_n, a_cap * torch.sigmoid(strat_raw[:, 0]) * pod_cap_mult, exp_bid_frac)
+    exp_bid_frac = torch.where(is_l111_n, torch.minimum(exp_bid_frac, inv_targ_110), exp_bid_frac)
+    renorm_blend = torch.where(is_l111_2d, torch.ones_like(renorm_blend), torch.where(is_l110_2d, torch.zeros_like(renorm_blend), renorm_blend))
+
+    ech_log = torch.log(echelon_k01 + 0.12).unsqueeze(0)
+    msh_b110 = 0.12 + 0.18 * torch.sigmoid(strat_raw[:, 44:45])
+    msh_a110 = 0.12 + 0.18 * torch.sigmoid(strat_raw[:, 44:45] + 0.25)
+    pi_bid = torch.where(is_l110_2d, _fanned_slot_softmax((1.6 * torch.tanh(strat_raw[:, 1:2])) * ech_log, tau_b, msh_b110, floor=0.015), pi_bid)
+    pi_ask = torch.where(is_l110_2d, _fanned_slot_softmax((1.6 * torch.tanh(strat_raw[:, 13:14])) * ech_log, tau_a, msh_a110, floor=0.015), pi_ask)
+
+    q_inv = torch.clamp((pos_qty * mid_now) / torch.clamp(tot_bud_eff, min=25.0), 0.0, 1.2)
+    inv_err = q_inv - inv_targ_110
+    sk_sh = sk_gain * w_pct * inv_err
+    fr_b110 = p_star * (1.0 - min_hsp - torch.clamp(sk_sh, min=0.0))
+    fr_a110 = p_star * (1.0 + min_hsp + torch.clamp(-sk_sh, min=0.0) + 0.50 * w_pct * torch.clamp(drift_s, min=0.0))
+    sp_b110 = w_pct * (1.0 + 0.50 * torch.clamp(inv_err, min=0.0))
+    sp_a110 = w_pct * (1.0 + 0.50 * torch.clamp(-inv_err, min=0.0) + 0.50 * torch.clamp(drift_s, min=0.0))
+    dr_110 = (1.0 - eff_vq_w) * (sp_b110.unsqueeze(1) * curve_b) + eff_vq_w * _l500_vol_to_drop_pct_bid(l500_w0[:, 0:7], torch.clamp(dep_b_w, min=100.0).unsqueeze(1) * (sp_b110 / torch.clamp(w_pct, min=1e-4)).unsqueeze(1) * curve_b, W, E, S)
+    rs_110 = (1.0 - eff_vq_w) * (sp_a110.unsqueeze(1) * curve_a) + eff_vq_w * _l500_vol_to_rise_pct_ask(l500_w0[:, 7:12], torch.clamp(dep_a_w, min=100.0).unsqueeze(1) * (sp_a110 / torch.clamp(w_pct, min=1e-4)).unsqueeze(1) * curve_a, W, E, S)
+    tb_110 = torch.clamp(torch.round(torch.minimum(fr_b110.unsqueeze(1) * (1.0 - dr_110), max_maker_bid) / tick_size) * tick_size, min=tick_size)
+    ta_110 = torch.maximum(min_maker_ask, torch.round((fr_a110.unsqueeze(1) * (1.0 + rs_110)) / tick_size) * tick_size)
+    t_bid_px = torch.where(is_l110_2d, tb_110, t_bid_px)
+    t_ask_px = torch.where(is_l110_2d, ta_110, t_ask_px)
+    ask_act_frac = torch.where(is_l110_n, torch.clamp(1.0 - 0.65 * torch.clamp(drift_s, min=0.0) * conf_s, 0.20, 1.0), torch.ones_like(b1))
+
+    # L111-Hyb (kvm[2] > 2.5): 100% тактика L72 Tranche Carousel / Spread Sniper / Recycle L109R
+    # + независимый стратегический макро-щит (#24..#31 в ch[26:30]) + анти-стэкинг DCA + защита от сделок в минус:
+    sh_hyb = 0.04 * torch.tanh(strat_raw[:, 26])
+    dr_hyb = torch.tanh(strat_raw[:, 28])
+    cf_hyb = torch.sigmoid(strat_raw[:, 29] + 1.1)
+    acap_hyb = torch.clamp((mid_now * torch.minimum(kap_fl_111 * flow_1h, kap_bk_111 * torch.maximum(struct_dep_111, 0.25 * flow_1h))) / torch.clamp(tot_bud_eff, min=25.0), 0.0, 1.0) * cf_hyb
+    dq_hyb = 0.15 + 1.15 * torch.sigmoid(kvm_n[:, 6])
+    inv_t_hyb = torch.clamp(0.55 + dq_hyb * dr_hyb, 0.03, 0.96)
+    exp_b_hyb = torch.minimum(acap_hyb * torch.sigmoid(strat_raw[:, 0]) * pod_cap_mult, inv_t_hyb)
+    exp_bid_frac = torch.where(is_hyb_n, exp_b_hyb, exp_bid_frac)
+    renorm_blend = torch.where(is_hyb_2d, torch.ones_like(renorm_blend), renorm_blend)
+    ask_act_frac = torch.where(is_hyb_n, torch.clamp(1.0 - 0.55 * torch.clamp(dr_hyb, min=0.0) * cf_hyb, 0.25, 1.0), ask_act_frac)
+
+    inv_step_hyb = q_inv * (0.0025 + 0.0325 * torch.sigmoid(kvm_n[:, 5])) + torch.clamp(-sh_hyb, min=0.0)
+    min_edge_hyb = 2.2 * maker_fee + 0.0120 * torch.sigmoid(kvm_n[:, 7])
+    b_cap_hyb = torch.minimum(a1 * (1.0 - min_edge_hyb), b1 + 2.0 * tick_size).unsqueeze(1)
+    raw_tb_hyb = torch.minimum(raw_t_bid * (1.0 - inv_step_hyb).unsqueeze(1), b_cap_hyb)
+    tb_hyb = torch.clamp(torch.round(torch.minimum(raw_tb_hyb, max_maker_bid) / tick_size) * tick_size, min=tick_size)
+
+    tp_net_hyb = (0.0012 + 0.0138 * torch.sigmoid(kvm_n[:, 7])).unsqueeze(1)
+    prof_fl_hyb = eff_ref_entry_k * (1.0 + tp_net_hyb)
+    bear_unw_hyb = (torch.clamp((-dr_hyb - 0.45) * 2.2, 0.0, 1.0) * cf_hyb).unsqueeze(1) * ech_front_sq * hp_now_mask.float()
+    eff_fl_hyb = prof_fl_hyb * (1.0 - bear_unw_hyb) + (a1.unsqueeze(1) * 1.0005) * bear_unw_hyb
+    raw_ta_hyb = torch.maximum(raw_t_ask, eff_fl_hyb)
+    snip_a_ok = ((a1.unsqueeze(1) - tick_size) >= eff_fl_hyb) & ((dr_hyb <= 0.25).unsqueeze(1))
+    snip_a_px = torch.maximum(eff_fl_hyb, a1.unsqueeze(1) - tick_size)
+    raw_ta_hyb = torch.where(snip_a_ok & (ech0_m > 0.5), snip_a_px, raw_ta_hyb)
+    ta_hyb = torch.maximum(min_maker_ask, torch.round(raw_ta_hyb / tick_size) * tick_size)
+
+    t_bid_px = torch.where(is_hyb_2d, tb_hyb, t_bid_px)
+    t_ask_px = torch.where(is_hyb_2d, ta_hyb, t_ask_px)
+
+    is_coal_2d = is_l111_2d | is_hyb_2d
     target_bid_pool_usd = torch.clamp(tot_bud_eff * 0.996 * exp_bid_frac - pos_qty * b1, min=0.0)
+    # L111 / Hyb: коалесценция мелких эшелонов (< $18 на слот) без потери капитала на пороге биржи $12:
+    ech_idx_f = torch.round(echelon_k01 * 11.0).unsqueeze(0)
+    k_act_b = torch.clamp(torch.floor(target_bid_pool_usd / 18.0), min=1.0, max=12.0).unsqueeze(1)
+    pib_m = torch.where(ech_idx_f < k_act_b, pi_bid, torch.zeros_like(pi_bid))
+    pib_111 = pib_m / torch.clamp(pib_m.sum(dim=1, keepdim=True), min=1e-6)
+    pi_bid = torch.where(is_coal_2d, pib_111, pi_bid)
+
+    k_act_a = torch.clamp(torch.floor((pos_qty * ask_act_frac * a1) / 18.0), min=1.0, max=12.0).unsqueeze(1)
+    pia_m = torch.where(ech_idx_f < k_act_a, pi_ask, torch.zeros_like(pi_ask))
+    pia_111 = pia_m / torch.clamp(pia_m.sum(dim=1, keepdim=True), min=1e-6)
+    pi_ask = torch.where(is_coal_2d, pia_111, pi_ask)
+
     q_target_b = (target_bid_pool_usd.unsqueeze(1) * pi_bid) / (t_bid_px * (1.0 + maker_fee))
     q_target_b = torch.where((q_target_b >= 2.0) & ((q_target_b * t_bid_px) >= 12.0), q_target_b, torch.zeros_like(q_target_b))
 
-    q_target_a = torch.where(hp_now_mask, pos_qty.unsqueeze(1) * pi_ask, torch.zeros_like(pi_ask))
+    q_target_a = torch.where(hp_now_mask, (pos_qty * ask_act_frac).unsqueeze(1) * pi_ask, torch.zeros_like(pi_ask))
     q_target_a = torch.where(q_target_a >= 2.0, q_target_a, torch.zeros_like(q_target_a))
 
     # 4. Модально-контекстный Послотовый Нейро-Регулятор (26D -> 48 -> 2D с гистерезисом ценности очереди):
@@ -785,13 +1112,21 @@ def _order3_clean_tick_step(
         + 0.35 * (mkt_w[:, 61:62].float() + mkt_w[:, 62:63].float())
         + 0.25 * (mkt_w[:, 72:73].float() + mkt_w[:, 74:75].float())
     ).to(dt)
-    slot_edge_b = torch.clamp((((a1.unsqueeze(1) - t_bid_px) / torch.clamp(t_bid_px, min=tick_size)) - 2.0 * maker_fee) * 40.0, -2.0, 3.0)
+    slot_edge_b_0 = torch.clamp((((a1.unsqueeze(1) - t_bid_px) / torch.clamp(t_bid_px, min=tick_size)) - 2.0 * maker_fee) * 40.0, -2.0, 3.0)
+    slot_edge_b_110 = torch.clamp((((p_star.unsqueeze(1) - t_bid_px) / torch.clamp(p_star.unsqueeze(1), min=tick_size)) - 2.0 * maker_fee) * 40.0, -2.0, 3.0)
+    slot_edge_b = torch.where(is_l110_2d, slot_edge_b_110, slot_edge_b_0)
     slot_exec_b = (0.50 * mkt_w[:, 48:49] + 0.25 * mkt_w[:, 82:83] + 0.25 * mkt_w[:, 83:84] + 0.55 * o1_slot_imp).expand(N, S)
-    slot_edge_a = torch.where(
+    slot_edge_a_0 = torch.where(
         hp_now_mask & (avg_entry.unsqueeze(1) > 1e-4),
         torch.clamp((((t_ask_px - avg_entry.unsqueeze(1)) / torch.clamp(avg_entry.unsqueeze(1), min=tick_size)) - 2.0 * maker_fee) * 40.0, -2.5, 3.0),
         torch.zeros_like(t_ask_px),
     )
+    slot_edge_a_110 = torch.where(
+        hp_now_mask,
+        torch.clamp((((t_ask_px - p_star.unsqueeze(1)) / torch.clamp(p_star.unsqueeze(1), min=tick_size)) - 2.0 * maker_fee) * 40.0, -2.5, 3.0),
+        torch.zeros_like(t_ask_px),
+    )
+    slot_edge_a = torch.where(is_l110_2d, slot_edge_a_110, slot_edge_a_0)
     slot_exec_a = (0.55 * mkt_w[:, 45:46] + 0.25 * mkt_w[:, 80:81] - 0.55 * o1_slot_imp).expand(N, S)
 
     # 4D датчики реальной FIFO-очереди и долгого горизонта удержания (снимает слепоту регулятора к qprog и стенам L2!):
@@ -801,6 +1136,12 @@ def _order3_clean_tick_step(
     qa_eta_a = torch.where(had_a_pre, torch.clamp(torch.log1p(ask_qa / roll_buy_n.unsqueeze(1)) / 4.0, 0.0, 2.5), torch.zeros_like(ask_qty))
     t_vis_bq = _lookup_sparse_bid_lob_q(b_p10_1w, b_q10_raw_1w, t_bid_px, W, E, S, tick_size)
     t_vis_aq = _lookup_sparse_ask_lob_q(a_p10_1w, a_q10_raw_1w, t_ask_px, W, E, S, tick_size)
+    # L103 Honest L500 Deep Queue: если целевой бид глубже 10-го видимого уровня, берём реальный кумулятивный объём стены L500!
+    b10_floor_px = b_p10[:, 9:10]
+    deep_beyond_l10 = (t_bid_px < (b10_floor_px - 0.5 * tick_size)) & (eff_vq_w > 0.01)
+    drop_from_b1 = torch.clamp((b1.unsqueeze(1) - t_bid_px) / torch.clamp(b1.unsqueeze(1), min=tick_size), 0.0, 0.10)
+    l500_ahead_bq = 0.50 * _l500_drop_pct_to_vol_bid(l500_w0[:, 0:7], drop_from_b1, W, E, S)
+    t_vis_bq = torch.where(deep_beyond_l10, torch.maximum(t_vis_bq, l500_ahead_bq), t_vis_bq)
     wall_b_log = torch.clamp(torch.log1p((t_vis_bq * t_bid_px) / bud_2d) / 2.0, 0.0, 2.5)
     wall_a_log = torch.clamp(torch.log1p((t_vis_aq * t_ask_px) / bud_2d) / 2.0, 0.0, 2.5)
     hold_long_1d = torch.where(hp_now, torch.clamp(torch.log1p(torch.clamp(s_cur_f - entry_s.float(), min=0.0) / 60.0) / 4.0, 0.0, 2.0), torch.zeros_like(b1))
@@ -849,14 +1190,55 @@ def _order3_clean_tick_step(
     ra_out = (torch.bmm(ra_h, w_reg2_g).float() + b_reg2_a_g.float()).view(G, W, B, S, 2).permute(1, 0, 2, 3, 4).reshape(N, S, 2)
     # T0.4: Эндогенный гистерезис перестановки глубоких заявок [57] (снижает churn отмен в 10-15x, 0.00e+00 при b2=-12):
     hyst_band = 0.0080 * torch.sigmoid(strat_raw[:, 57]).unsqueeze(1)
+    ech_hyst = (0.40 + 1.20 * echelon_k01).unsqueeze(0)
+    eff_hb_b = torch.where(is_l110_2d, (0.0015 + hyst_band) * ech_hyst, hyst_band)
     abs_drift_b = torch.abs(t_bid_px - bid_px) / torch.clamp(b1.unsqueeze(1), min=tick_size)
-    deep_rest_b = (had_b_pre & (bid_px < b1.unsqueeze(1) * 0.992) & (hyst_band > 2e-5)).float()
-    hyst_damp_b = 8.0 * torch.sigmoid((hyst_band - abs_drift_b) * 1200.0) * deep_rest_b
+    deep_rest_b = torch.where(is_l110_2d, had_b_pre.float(), (had_b_pre & (bid_px < b1.unsqueeze(1) * 0.992) & (hyst_band > 2e-5)).float())
+    hyst_damp_b = 8.0 * torch.sigmoid((eff_hb_b - abs_drift_b) * 1200.0) * deep_rest_b
     rb_cnl_adj = rb_out[:, :, 1] - hyst_damp_b
-    g_plc_b = rb_out[:, :, 0] > 0.0
+    abs_drift_a = torch.abs(t_ask_px - ask_px) / torch.clamp(a1.unsqueeze(1), min=tick_size)
+    hyst_damp_a = torch.where(is_l110_2d, 8.0 * torch.sigmoid(((0.0015 + hyst_band) * ech_hyst - abs_drift_a) * 1200.0) * had_a_pre.float(), torch.zeros_like(ask_qty))
+    ra_cnl_adj = ra_out[:, :, 1] - hyst_damp_a
+    # L111: прямое эндогенное управление постановкой и гистерезисным снятием БЕЗ замороженного L92 MLP-блокиратора:
+    hb111_base = (0.0020 + 0.0220 * torch.sigmoid(strat_raw[:, 57])).unsqueeze(1)
+    hb111_ech = hb111_base * (0.45 + 1.35 * echelon_k01).unsqueeze(0)
+    cur_b_usd_tot = (bid_qty * bid_px).sum(dim=1, keepdim=True)
+    veto_evac_b = (cur_b_usd_tot > (target_bid_pool_usd.unsqueeze(1) * 1.30 + 24.0)) | (q_target_b < 0.5)
+    ech_prio = (0.20 + echelon_k01).unsqueeze(0)
+    rb_cnl_111 = torch.where(
+        had_b_pre,
+        torch.maximum((abs_drift_b - hb111_ech) * 100.0, torch.where(veto_evac_b, 6.0 * ech_prio, torch.full_like(bid_qty, -5.0))),
+        torch.full_like(bid_qty, -5.0),
+    )
+    deact_a = (q_target_a < 0.5) | ((ask_qty < 0.42 * q_target_a) & (a_age_s > 0.35))
+    ra_cnl_111 = torch.where(
+        had_a_pre,
+        torch.maximum((abs_drift_a - hb111_ech) * 100.0, torch.where(deact_a, torch.full_like(ask_qty, 4.0), torch.full_like(ask_qty, -5.0))),
+        torch.full_like(ask_qty, -5.0),
+    )
+    rb_cnl_adj = torch.where(is_l111_2d, rb_cnl_111, rb_cnl_adj)
+    ra_cnl_adj = torch.where(is_l111_2d, ra_cnl_111, ra_cnl_adj)
+    # L111-Hyb (kvm[2] > 2.5): гистерезис с защитой прогресса очереди qprog и без ложного сноса ордеров после частичных филлов:
+    hb_hyb_b = hb111_ech * (1.0 + 1.50 * qprog_b)
+    hb_hyb_a = hb111_ech * (1.0 + 1.50 * qprog_a)
+    over_exp_b = ((pos_qty * b1).unsqueeze(1) + cur_b_usd_tot) > ((tot_bud_eff * exp_bid_frac).unsqueeze(1) * 1.25 + 24.0)
+    over_exp_a = ask_qty.sum(dim=1, keepdim=True) > ((pos_qty * ask_act_frac).unsqueeze(1) * 1.25 + 2.0)
+    rb_cnl_hyb = torch.where(
+        had_b_pre,
+        torch.maximum((abs_drift_b - hb_hyb_b) * 100.0, torch.where(over_exp_b, 6.0 * ech_prio, torch.full_like(bid_qty, -5.0))),
+        torch.full_like(bid_qty, -5.0),
+    )
+    ra_cnl_hyb = torch.where(
+        had_a_pre,
+        torch.maximum((abs_drift_a - hb_hyb_a) * 100.0, torch.where(over_exp_a, 4.0 * ech_prio, torch.full_like(ask_qty, -5.0))),
+        torch.full_like(ask_qty, -5.0),
+    )
+    rb_cnl_adj = torch.where(is_hyb_2d, rb_cnl_hyb, rb_cnl_adj)
+    ra_cnl_adj = torch.where(is_hyb_2d, ra_cnl_hyb, ra_cnl_adj)
+    g_plc_b = torch.where(is_coal_2d, q_target_b >= 2.0, rb_out[:, :, 0] > 0.0)
     g_cnl_b = rb_cnl_b_mask = rb_cnl_adj > 0.0
-    g_plc_a = ra_out[:, :, 0] > 0.0
-    g_cnl_a = ra_out[:, :, 1] > 0.0
+    g_plc_a = torch.where(is_coal_2d, q_target_a >= 2.0, ra_out[:, :, 0] > 0.0)
+    g_cnl_a = ra_cnl_adj > 0.0
     # 5. Ранжированное по срочности снятие ордеров (в полёте HTTP до bid_act_s/ask_act_s ордер ещё не подтверждён движком Peatio -> рутинный cancel ждёт оседания в книге!):
     settled_b = (s_2d >= bid_act_s) if true_latency else torch.ones_like(had_b_pre)
     crossed_b = bid_px >= (a1.unsqueeze(1) - 0.1 * tick_size)
@@ -872,7 +1254,7 @@ def _order3_clean_tick_step(
     settled_a = (s_2d >= ask_act_s) if true_latency else torch.ones_like(had_a_pre)
     crossed_a = ask_px <= (b1.unsqueeze(1) + 0.1 * tick_size)
     want_cnl_a = had_a_pre & ((~hp_now_mask) | crossed_a | (settled_a & g_cnl_a))
-    prio_cnl_a = torch.where(want_cnl_a, ra_out[:, :, 1] + (crossed_a | (~hp_now_mask)).float() * 100.0, torch.full_like(ask_qty, -1e4))
+    prio_cnl_a = torch.where(want_cnl_a, ra_cnl_adj + (crossed_a | (~hp_now_mask)).float() * 100.0, torch.full_like(ask_qty, -1e4))
     ord_ca = torch.argsort(prio_cnl_a, dim=1, descending=True)
     inv_ca = torch.argsort(ord_ca, dim=1)
     want_ca_s = torch.gather(want_cnl_a.float(), 1, ord_ca)
@@ -916,7 +1298,9 @@ def _order3_clean_tick_step(
     full_share_b = torch.where(sum_pi_sel_b > 1e-6, pi_sel_b / torch.clamp(sum_pi_sel_b, min=1e-6), torch.zeros_like(pi_sel_b))
     raw_share_b = torch.where(want_place_b, torch.minimum(pi_bid, full_share_b), torch.zeros_like(pi_bid))
     share_sel_b = renorm_blend * full_share_b + (1.0 - renorm_blend) * raw_share_b
-    plc_b_qty = torch.floor(((avail_b_usd.unsqueeze(1) * share_sel_b * 0.999) / (t_bid_px * (1.0 + maker_fee))) * 10000.0) / 10000.0
+    raw_plc_b_qty = ((avail_b_usd.unsqueeze(1) * share_sel_b * 0.999) / (t_bid_px * (1.0 + maker_fee)))
+    raw_plc_b_qty = torch.where(is_coal_2d, torch.minimum(raw_plc_b_qty, 1.15 * q_target_b), raw_plc_b_qty)
+    plc_b_qty = torch.floor(raw_plc_b_qty * 10000.0) / 10000.0
     valid_b = want_place_b & (plc_b_qty >= 2.0) & ((plc_b_qty * t_bid_px) >= 12.0)
     plc_b_qty = torch.where(valid_b, plc_b_qty, torch.zeros_like(plc_b_qty))
     n_plc_b_step = valid_b.long().sum(dim=1)
@@ -953,7 +1337,7 @@ def _order3_clean_tick_step(
 
     fill_sync_lag = 1 if true_latency else 0
     fill_synced_mask = ((s_2d >= entry_s.unsqueeze(1) + fill_sync_lag) if fill_sync_lag > 0 else torch.ones_like(hp_now_mask))
-    unreserved_pos = torch.clamp(pos_qty - ask_qty.sum(dim=1) - cnl_locked_a_qty, min=0.0).unsqueeze(1)
+    unreserved_pos = torch.clamp(pos_qty * ask_act_frac - ask_qty.sum(dim=1) - cnl_locked_a_qty, min=0.0).unsqueeze(1)
     empty_a_now = (ask_qty <= 1e-6) & ((~clear_a) if true_latency else torch.ones_like(clear_a))
     cand_plc_a = empty_a_now & hp_now_mask & fill_synced_mask & g_plc_a & (pi_ask > 1e-4) & (unreserved_pos >= 2.0)
     ord_a_idx = torch.argsort(torch.where(cand_plc_a, pi_ask, torch.full_like(pi_ask, -1.0)), dim=1, descending=True)
@@ -967,7 +1351,9 @@ def _order3_clean_tick_step(
     full_share_a = torch.where(sum_pi_sel_a > 1e-6, pi_sel_a / torch.clamp(sum_pi_sel_a, min=1e-6), torch.zeros_like(pi_sel_a))
     raw_share_a = torch.where(want_place_a, torch.minimum(pi_ask, full_share_a), torch.zeros_like(pi_ask))
     share_sel_a = renorm_blend * full_share_a + (1.0 - renorm_blend) * raw_share_a
-    plc_a_qty = torch.floor((unreserved_pos * share_sel_a) * 10000.0) / 10000.0
+    raw_plc_a_qty = unreserved_pos * share_sel_a
+    raw_plc_a_qty = torch.where(is_coal_2d, torch.minimum(raw_plc_a_qty, 1.15 * q_target_a), raw_plc_a_qty)
+    plc_a_qty = torch.floor(raw_plc_a_qty * 10000.0) / 10000.0
     valid_a = want_place_a & (plc_a_qty >= 2.0)
     plc_a_qty = torch.where(valid_a, plc_a_qty, torch.zeros_like(plc_a_qty))
     n_plc_a_step = valid_a.long().sum(dim=1)
@@ -1298,6 +1684,8 @@ def _order3_clean_tick_step(
     is_risk_off = is_dn_30m | (mkt_w[:, 81] > 0.285)
     is_deep_fill = has_buy & (avg_fill_b_px < b1 * 0.988)
     bo_dropped = mkt_w[:, 21] <= -1.25
+    drift_step_usd = pos_pre_buy * (nb1_1d - b1) * (1.0 - maker_fee)
+    turn_step_usd = deq_step - drift_step_usd
     d_reg = torch.stack(
         [
             torch.where(is_up_30m, deq_step, torch.zeros_like(deq_step)),
@@ -1306,6 +1694,8 @@ def _order3_clean_tick_step(
             torch.where(is_risk_off, torch.clamp((pos_qty * nb1_1d) / torch.clamp(budget, min=25.0), 0.0, 1.5), torch.zeros_like(deq_step)),
             (is_deep_fill & (~bo_dropped)).float(),
             (is_deep_fill & bo_dropped).float(),
+            drift_step_usd,
+            turn_step_usd,
         ],
         dim=-1,
     )
@@ -1401,6 +1791,17 @@ def _get_or_build_order3_cudagraph(
         "res_q_c": torch.ones((C, MAX_RES_BANDS_ORDER3, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=device),
         "res_du_c": torch.zeros((C, MAX_RES_BANDS_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=device),
         "res_p_c": torch.zeros((C, 1, MAX_RES_BANDS_ORDER3), dtype=torch.float32, device=device),
+        "res_phi_mean_c": torch.zeros((C, 1, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=device),
+        "res_phi_proj_c": torch.eye(RES_PHI_DIM_ORDER3, dtype=torch.float32, device=device).unsqueeze(0).repeat(C, 1, 1),
+        "kern_alpha_c": torch.full((C, 1, M_KERN_ORDER3), -100.0, dtype=torch.float32, device=device),
+        "kern_p_c": torch.ones((C, 1, M_KERN_ORDER3), dtype=torch.float32, device=device),
+        "kern_proj_flat_c": torch.zeros((C, KERN_STATE_DIM_ORDER3, M_KERN_ORDER3 * KERN_RANK_ORDER3), dtype=torch.float32, device=device),
+        "kern_bmu_c": torch.zeros((C, 1, M_KERN_ORDER3, KERN_RANK_ORDER3), dtype=torch.float32, device=device),
+        "kern_u_c": torch.zeros((C, M_KERN_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=device),
+        "kern_slope_flat_c": torch.zeros((C, M_KERN_ORDER3 * KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=device),
+        "kern_vol_mode_c": torch.zeros((C, 1, KERN_VOL_MODE_DIM_ORDER3), dtype=torch.float32, device=device),
+        "fk96_w_all": torch.zeros((win_len - 1, W, K_WHITE_ORDER3), dtype=torch.float32, device=device),
+        "l500_w_all": torch.zeros((win_len - 1, W, L500_LADDER_DIM_ORDER3), dtype=torch.float32, device=device),
         "echelon_k01": torch.linspace(0.0, 1.0, S, dtype=torch.float32, device=device),
         "budget": torch.full((N,), 1000.0, dtype=torch.float32, device=device),
         "mem_h": torch.zeros((N, MEM_DIM_ORDER3), dtype=dt, device=device),
@@ -1441,7 +1842,7 @@ def _get_or_build_order3_cudagraph(
         "n_requeues": torch.zeros(N, dtype=torch.int32, device=device),
         "last_sell_px": torch.zeros(N, dtype=torch.float32, device=device),
         "last_sell_s": torch.full((N,), -9999, dtype=torch.int32, device=device),
-        "reg_stats": torch.zeros((N, 6), dtype=torch.float32, device=device),
+        "reg_stats": torch.zeros((N, 8), dtype=torch.float32, device=device),
     }
 
     state_keys = [
@@ -1489,6 +1890,10 @@ def _get_or_build_order3_cudagraph(
             buf["wreg_res1_c"], buf["breg_res_c"], buf["wreg_res2_c"],
             buf["wreg2_c"], buf["breg2b_c"], buf["breg2a_c"],
             buf["res_amp_c"], buf["res_center_c"], buf["res_q_c"], buf["res_du_c"], buf["res_p_c"],
+            buf["res_phi_mean_c"], buf["res_phi_proj_c"],
+            buf["kern_alpha_c"], buf["kern_p_c"], buf["kern_proj_flat_c"], buf["kern_bmu_c"], buf["kern_u_c"], buf["kern_slope_flat_c"], buf["kern_vol_mode_c"],
+            buf["fk96_w_all"].index_select(0, si).squeeze(0),
+            buf["l500_w_all"].index_select(0, si).squeeze(0),
             buf["echelon_k01"], buf["budget"],
             *(buf[k] for k in state_keys),
             tick_sz, maker_fee, taker_fee, true_latency, False,
@@ -1602,6 +2007,8 @@ def evaluate_order3_basket(
     wrec_l, brec_l, wmem2h_l = [], [], []
     wreg1_l, breg1b_l, breg1a_l, wregr1_l, bregr_l, wregr2_l, wreg2_l, breg2b_l, breg2a_l = [], [], [], [], [], [], [], [], []
     res_amp_l, res_center_l, res_q_l, res_du_l, res_p_l = [], [], [], [], []
+    res_phi_mean_l, res_phi_proj_l = [], []
+    kern_alpha_l, kern_p_l, kern_proj_flat_l, kern_bmu_l, kern_u_l, kern_slope_flat_l, kern_vol_mode_l = [], [], [], [], [], [], []
     for st in cand_states:
         w1_t = st['w1'].to(device=device, dtype=torch.float32)
         if w1_t.shape[0] != TOTAL_DIM_ORDER3:
@@ -1800,12 +2207,70 @@ def evaluate_order3_basket(
                 res_p_l.append(st['res_p'].to(device=device, dtype=torch.float32).view(1, MAX_RES_BANDS_ORDER3))
             else:
                 res_p_l.append(torch.zeros((1, MAX_RES_BANDS_ORDER3), dtype=torch.float32, device=device))
+            if 'res_phi_mean' in st and st['res_phi_mean'].numel() == RES_PHI_DIM_ORDER3:
+                res_phi_mean_l.append(st['res_phi_mean'].to(device=device, dtype=torch.float32).view(1, RES_PHI_DIM_ORDER3))
+            else:
+                res_phi_mean_l.append(torch.zeros((1, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=device))
+            if 'res_phi_proj' in st and st['res_phi_proj'].numel() == RES_PHI_DIM_ORDER3 * RES_PHI_DIM_ORDER3:
+                res_phi_proj_l.append(st['res_phi_proj'].to(device=device, dtype=torch.float32).view(RES_PHI_DIM_ORDER3, RES_PHI_DIM_ORDER3))
+            else:
+                res_phi_proj_l.append(torch.eye(RES_PHI_DIM_ORDER3, dtype=torch.float32, device=device))
         else:
             res_amp_l.append(torch.zeros((1, MAX_RES_BANDS_ORDER3), dtype=torch.float32, device=device))
             res_center_l.append(torch.zeros((MAX_RES_BANDS_ORDER3, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=device))
             res_q_l.append(torch.ones((MAX_RES_BANDS_ORDER3, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=device))
             res_du_l.append(torch.zeros((MAX_RES_BANDS_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=device))
             res_p_l.append(torch.zeros((1, MAX_RES_BANDS_ORDER3), dtype=torch.float32, device=device))
+            res_phi_mean_l.append(torch.zeros((1, RES_PHI_DIM_ORDER3), dtype=torch.float32, device=device))
+            res_phi_proj_l.append(torch.eye(RES_PHI_DIM_ORDER3, dtype=torch.float32, device=device))
+        if 'kern_alpha' in st and st['kern_alpha'].numel() in (16, M_KERN_ORDER3):
+            m_in = int(st['kern_alpha'].numel())
+            ka_in = st['kern_alpha'].to(device=device, dtype=torch.float32).view(1, m_in)
+            kp_in = st['kern_p'].to(device=device, dtype=torch.float32).view(1, m_in)
+            kpr_in = st['kern_proj'].to(device=device, dtype=torch.float32).view(m_in, KERN_RANK_ORDER3, -1)
+            kmu_in = st['kern_mu'].to(device=device, dtype=torch.float32).view(m_in, -1)
+            ku_in = st['kern_u'].to(device=device, dtype=torch.float32).view(m_in, EXPERT_OUT_DIM_ORDER3)
+
+            ka_t = torch.full((1, M_KERN_ORDER3), -100.0, dtype=torch.float32, device=device)
+            kp_t = torch.ones((1, M_KERN_ORDER3), dtype=torch.float32, device=device)
+            kpr_raw = torch.zeros((M_KERN_ORDER3, KERN_RANK_ORDER3, KERN_STATE_DIM_ORDER3), dtype=torch.float32, device=device)
+            kmu_raw = torch.zeros((M_KERN_ORDER3, KERN_STATE_DIM_ORDER3), dtype=torch.float32, device=device)
+            ku_t = torch.zeros((M_KERN_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=device)
+
+            cm_k = min(m_in, M_KERN_ORDER3)
+            cd_k = min(KERN_STATE_DIM_ORDER3, kpr_in.shape[-1])
+            ka_t[:, :cm_k] = ka_in[:, :cm_k]
+            kp_t[:, :cm_k] = kp_in[:, :cm_k]
+            kpr_raw[:cm_k, :, :cd_k] = kpr_in[:cm_k, :, :cd_k]
+            kmu_raw[:cm_k, :cd_k] = kmu_in[:cm_k, :cd_k]
+            ku_t[:cm_k, :] = ku_in[:cm_k, :]
+
+            kbmu_t = torch.matmul(kpr_raw, kmu_raw.unsqueeze(-1)).squeeze(-1).view(1, M_KERN_ORDER3, KERN_RANK_ORDER3)
+            kprf_t = kpr_raw.permute(2, 0, 1).reshape(KERN_STATE_DIM_ORDER3, M_KERN_ORDER3 * KERN_RANK_ORDER3)
+            ksl_full = torch.zeros((M_KERN_ORDER3, KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=device)
+            if 'kern_slope' in st and st['kern_slope'].numel() == m_in * KERN_RANK_ORDER3 * EXPERT_OUT_DIM_ORDER3:
+                ksl_full[:cm_k] = st['kern_slope'].to(device=device, dtype=torch.float32).view(m_in, KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3)[:cm_k]
+            ksl_t = ksl_full.reshape(M_KERN_ORDER3 * KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3)
+            kvm_t = torch.zeros((1, KERN_VOL_MODE_DIM_ORDER3), dtype=torch.float32, device=device)
+            if 'kern_vol_mode' in st and st['kern_vol_mode'].numel() >= 2:
+                kv_in = st['kern_vol_mode'].to(device=device, dtype=torch.float32).view(-1)
+                n_kv = min(KERN_VOL_MODE_DIM_ORDER3, int(kv_in.numel()))
+                kvm_t[0, :n_kv] = kv_in[:n_kv]
+            kern_alpha_l.append(ka_t)
+            kern_p_l.append(kp_t)
+            kern_proj_flat_l.append(kprf_t)
+            kern_bmu_l.append(kbmu_t)
+            kern_u_l.append(ku_t)
+            kern_slope_flat_l.append(ksl_t)
+            kern_vol_mode_l.append(kvm_t)
+        else:
+            kern_alpha_l.append(torch.full((1, M_KERN_ORDER3), -100.0, dtype=torch.float32, device=device))
+            kern_p_l.append(torch.ones((1, M_KERN_ORDER3), dtype=torch.float32, device=device))
+            kern_proj_flat_l.append(torch.zeros((KERN_STATE_DIM_ORDER3, M_KERN_ORDER3 * KERN_RANK_ORDER3), dtype=torch.float32, device=device))
+            kern_bmu_l.append(torch.zeros((1, M_KERN_ORDER3, KERN_RANK_ORDER3), dtype=torch.float32, device=device))
+            kern_u_l.append(torch.zeros((M_KERN_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=device))
+            kern_slope_flat_l.append(torch.zeros((M_KERN_ORDER3 * KERN_RANK_ORDER3, EXPERT_OUT_DIM_ORDER3), dtype=torch.float32, device=device))
+            kern_vol_mode_l.append(torch.zeros((1, KERN_VOL_MODE_DIM_ORDER3), dtype=torch.float32, device=device))
 
     w1_c = torch.stack(w1_l, dim=0).contiguous()
     w1_mkt_c = w1_c[:, :MKT_DIM_ORDER3, :].contiguous()
@@ -1843,14 +2308,30 @@ def evaluate_order3_basket(
     res_q_c = torch.stack(res_q_l, dim=0).contiguous()
     res_du_c = torch.stack(res_du_l, dim=0).contiguous()
     res_p_c = torch.stack(res_p_l, dim=0).contiguous()
+    res_phi_mean_c = torch.stack(res_phi_mean_l, dim=0).contiguous()
+    res_phi_proj_c = torch.stack(res_phi_proj_l, dim=0).contiguous()
+    kern_alpha_c = torch.stack(kern_alpha_l, dim=0).contiguous()
+    kern_p_c = torch.stack(kern_p_l, dim=0).contiguous()
+    kern_proj_flat_c = torch.stack(kern_proj_flat_l, dim=0).contiguous()
+    kern_bmu_c = torch.stack(kern_bmu_l, dim=0).contiguous()
+    kern_u_c = torch.stack(kern_u_l, dim=0).contiguous()
+    kern_slope_flat_c = torch.stack(kern_slope_flat_l, dim=0).contiguous()
+    kern_vol_mode_c = torch.stack(kern_vol_mode_l, dim=0).contiguous()
 
     w_starts = torch.tensor([ws for _, ws, _, _ in val_windows], dtype=torch.long, device=device)
     total_max_t = len(mkt_39d_all) - 1
     t_steps = torch.arange(win_len, dtype=torch.long, device=device).unsqueeze(1) + w_starts.unsqueeze(0)
     t_steps_cl = torch.clamp(t_steps, max=total_max_t)
 
-    # Потоковый расчет z_mkt_w (pre_mkt считается блоками по 240 шагов: 10x экономия VRAM, 0 OOM на C=192!)
-    raw_mkt_slice = mkt_39d_all[t_steps_cl[:win_len - 1]]
+    # Потоковый расчет z_mkt_w (и L103 96D Full-Knowledge + 16D L500 при передаче расширенного 240D тензора!)
+    full_in_slice = mkt_39d_all[t_steps_cl[:win_len - 1]]
+    if full_in_slice.shape[-1] >= MKT_DIM_ORDER3 + K_WHITE_ORDER3 + L500_LADDER_DIM_ORDER3:
+        fk96_w_all = full_in_slice[..., MKT_DIM_ORDER3 : MKT_DIM_ORDER3 + K_WHITE_ORDER3].float().contiguous()
+        l500_w_all = full_in_slice[..., MKT_DIM_ORDER3 + K_WHITE_ORDER3 : MKT_DIM_ORDER3 + K_WHITE_ORDER3 + L500_LADDER_DIM_ORDER3].float().contiguous()
+    else:
+        fk96_w_all = torch.zeros((win_len - 1, W, K_WHITE_ORDER3), dtype=torch.float32, device=device)
+        l500_w_all = torch.zeros((win_len - 1, W, L500_LADDER_DIM_ORDER3), dtype=torch.float32, device=device)
+    raw_mkt_slice = full_in_slice[..., : min(full_in_slice.shape[-1], MKT_DIM_ORDER3)]
     if raw_mkt_slice.shape[-1] < MKT_DIM_ORDER3:
         pad_m = torch.zeros((*raw_mkt_slice.shape[:-1], MKT_DIM_ORDER3 - raw_mkt_slice.shape[-1]), dtype=raw_mkt_slice.dtype, device=device)
         raw_mkt_slice = torch.cat([raw_mkt_slice, pad_m], dim=-1)
@@ -1894,8 +2375,11 @@ def evaluate_order3_basket(
 
     budget_tiers = torch.tensor([1200.0, 1500.0, 1800.0, 2150.0, 2550.0, 3000.0], device=device)
     if budget_override is not None:
-        # Диагностический режим сверки с боевым сервером: все 6 сред получают точный бюджет live-счёта.
-        budget_tiers = torch.full((6,), float(budget_override), device=device)
+        if isinstance(budget_override, (list, tuple)):
+            budget_tiers = torch.tensor([float(x) for x in budget_override], dtype=torch.float32, device=device)
+        else:
+            # Диагностический режим сверки с боевым сервером: все 6 сред получают точный бюджет live-счёта.
+            budget_tiers = torch.full((6,), float(budget_override), device=device)
     env_budgets_e = budget_tiers.unsqueeze(0).expand(C, B_bud).reshape(E)
     budget = env_budgets_e.unsqueeze(0).expand(W, E).reshape(N).contiguous()
 
@@ -1904,7 +2388,12 @@ def evaluate_order3_basket(
     n_warm_steps = 180
     w_offs = torch.arange(-n_warm_steps * warm_stride, 0, warm_stride, dtype=torch.long, device=device).unsqueeze(1)
     t_warm_idx = torch.clamp(w_starts.unsqueeze(0) + w_offs, min=0, max=total_max_t)  # [180, W]
-    raw_warm = mkt_39d_all[t_warm_idx]
+    raw_warm_full = mkt_39d_all[t_warm_idx]
+    if raw_warm_full.shape[-1] >= MKT_DIM_ORDER3 + K_WHITE_ORDER3:
+        fk96_warm_last = raw_warm_full[-1, :, MKT_DIM_ORDER3 : MKT_DIM_ORDER3 + K_WHITE_ORDER3].float()
+    else:
+        fk96_warm_last = torch.zeros((W, K_WHITE_ORDER3), dtype=torch.float32, device=device)
+    raw_warm = raw_warm_full[..., : min(raw_warm_full.shape[-1], MKT_DIM_ORDER3)]
     if raw_warm.shape[-1] < MKT_DIM_ORDER3:
         raw_warm = torch.cat([raw_warm, torch.zeros((*raw_warm.shape[:-1], MKT_DIM_ORDER3 - raw_warm.shape[-1]), dtype=raw_warm.dtype, device=device)], dim=-1)
     z_warm = _scale_mkt_44d(raw_warm, dt).contiguous()  # [180, W, 88]
@@ -1963,13 +2452,24 @@ def evaluate_order3_basket(
     moe_act_w = F.silu(moe_up_w[:, :, :, :MOE_MLP_H_ORDER3]) * (2.0 * torch.sigmoid(moe_up_w[:, :, :, MOE_MLP_H_ORDER3:]))
     moe_mlp_w = torch.matmul(moe_act_w.permute(0, 2, 1, 3), wmdn_c).permute(0, 2, 1, 3).float()
     moe_w = moe_lin_w + moe_mlp_w
-    st_w = (gm_w.unsqueeze(-1) * moe_w).sum(dim=2)
+    z_st_w = torch.cat(
+        [
+            zw_last.unsqueeze(0).expand(C, W, MKT_DIM_ORDER3).float(),
+            mem_cw.float(),
+            torch.zeros((C, W, 8), dtype=torch.float32, device=device),
+            fk96_warm_last.unsqueeze(0).expand(C, W, K_WHITE_ORDER3).float(),
+        ],
+        dim=-1,
+    )
+    st_w, _ = _eval_simplex_kernel_moe_3d(
+        go_w, moe_w, z_st_w, kern_alpha_c, kern_p_c, kern_proj_flat_c, kern_bmu_c, kern_u_c, kern_slope_flat_c, kern_vol_mode_c
+    )
     phi_w = _extract_resonant_phi_16d(
         mem_cw,
         zw_last.unsqueeze(0).expand(C, W, MKT_DIM_ORDER3),
         torch.zeros((C, W), dtype=torch.float32, device=device),
     )
-    st_w = st_w + _apply_resonant_bank_3d(phi_w, res_amp_c, res_center_c, res_q_c, res_du_c, st_w[:, :, 0:1], res_p_c)
+    st_w = st_w + _apply_resonant_bank_3d(phi_w, res_amp_c, res_center_c, res_q_c, res_du_c, st_w[:, :, 0:1], res_p_c, res_phi_mean_c, res_phi_proj_c)
 
     mem_h = mem_cw.permute(1, 0, 2).unsqueeze(2).expand(W, C, B_bud, MEM_DIM_ORDER3).reshape(N, MEM_DIM_ORDER3).contiguous()
     gate_state = go_w.permute(1, 0, 2).unsqueeze(2).expand(W, C, B_bud, K_MODES_ORDER3).reshape(N, K_MODES_ORDER3).contiguous()
@@ -2037,7 +2537,7 @@ def evaluate_order3_basket(
     n_requeues = torch.zeros(N, dtype=torch.int32, device=device)
     last_sell_px = torch.zeros(N, dtype=torch.float32, device=device)
     last_sell_s = torch.full((N,), -9999, dtype=torch.int32, device=device)
-    reg_stats = torch.zeros((N, 6), dtype=torch.float32, device=device)
+    reg_stats = torch.zeros((N, 8), dtype=torch.float32, device=device)
 
     s_steps_i32 = torch.arange(win_len, dtype=torch.int32, device=device)
     total_sim_steps = win_len - 1
@@ -2078,6 +2578,11 @@ def evaluate_order3_basket(
         cb["wreg2_c"].copy_(wreg2_c); cb["breg2b_c"].copy_(breg2b_c); cb["breg2a_c"].copy_(breg2a_c)
         cb["res_amp_c"].copy_(res_amp_c); cb["res_center_c"].copy_(res_center_c)
         cb["res_q_c"].copy_(res_q_c); cb["res_du_c"].copy_(res_du_c); cb["res_p_c"].copy_(res_p_c)
+        cb["res_phi_mean_c"].copy_(res_phi_mean_c); cb["res_phi_proj_c"].copy_(res_phi_proj_c)
+        cb["kern_alpha_c"].copy_(kern_alpha_c); cb["kern_p_c"].copy_(kern_p_c)
+        cb["kern_proj_flat_c"].copy_(kern_proj_flat_c); cb["kern_bmu_c"].copy_(kern_bmu_c); cb["kern_u_c"].copy_(kern_u_c); cb["kern_slope_flat_c"].copy_(kern_slope_flat_c); cb["kern_vol_mode_c"].copy_(kern_vol_mode_c)
+        cb["fk96_w_all"].copy_(fk96_w_all)
+        cb["l500_w_all"].copy_(l500_w_all)
         cb["budget"].copy_(budget)
 
         init_states = [
@@ -2174,7 +2679,9 @@ def evaluate_order3_basket(
                     wg1_c, bg1_c, wgres1_c, bgres_c, wgres2_c, wg2_c, bg2_c,
                     wrec_c, brec_c, wmem2h_c,
                     wreg1_c, breg1b_c, breg1a_c, wreg_res1_c, breg_res_c, wreg_res2_c, wreg2_c, breg2b_c, breg2a_c,
-                    res_amp_c, res_center_c, res_q_c, res_du_c, res_p_c,
+                    res_amp_c, res_center_c, res_q_c, res_du_c, res_p_c, res_phi_mean_c, res_phi_proj_c,
+                    kern_alpha_c, kern_p_c, kern_proj_flat_c, kern_bmu_c, kern_u_c, kern_slope_flat_c, kern_vol_mode_c,
+                    fk96_w_all[s], l500_w_all[s],
                     echelon_k01, budget,
                     mem_h, gate_state, strat_state, cash, pos_qty, pos_cost_usd, avg_entry,
                     min_buy_px, low_tranche_qty, mid_buy_px, mid_tranche_qty, entry_s,
@@ -2348,7 +2855,7 @@ def evaluate_order3_basket(
             g_in = torch.zeros(C, device=device)
 
         dd_m = wd_mat.view(W, C, B_bud).max(dim=0).values.mean(dim=1)
-        rs_wcb = reg_stats.view(W, C, B_bud, 6)
+        rs_wcb = reg_stats.view(W, C, B_bud, 8)
         bud_wcb = budget.view(W, C, B_bud)
         up_bp_c = (10000.0 * rs_wcb[clean_idx, :, :, 0] / bud_wcb[clean_idx]).mean(dim=(0, 2)) if clean_idx else torch.zeros(C, device=device)
         dn_bp_c = (10000.0 * rs_wcb[clean_idx, :, :, 1] / bud_wcb[clean_idx]).mean(dim=(0, 2)) if clean_idx else torch.zeros(C, device=device)
@@ -2356,6 +2863,8 @@ def evaluate_order3_basket(
         rinv_c = (rs_wcb[clean_idx, :, :, 3] / n_steps_f).mean(dim=(0, 2)) if clean_idx else (rs_wcb[:, :, :, 3] / n_steps_f).mean(dim=(0, 2))
         bo_calm_c = rs_wcb[:, :, :, 4].sum(dim=0).mean(dim=1)
         bo_drop_c = rs_wcb[:, :, :, 5].sum(dim=0).mean(dim=1)
+        drift_ev_c = (100.0 * rs_wcb[clean_idx, :, :, 6] / bud_wcb[clean_idx]).mean(dim=(0, 2)) if clean_idx else (100.0 * rs_wcb[:, :, :, 6] / bud_wcb).mean(dim=(0, 2))
+        turn_ev_c = (100.0 * rs_wcb[clean_idx, :, :, 7] / bud_wcb[clean_idx]).mean(dim=(0, 2)) if clean_idx else (100.0 * rs_wcb[:, :, :, 7] / bud_wcb).mean(dim=(0, 2))
 
         if enforce_activity_floor and len(clean_idx) >= 4:
             # Директива D6: бездействие на сжатом флэте НЕ штрафуется! Штрафуются только лишние отмены, DD, ловля ножа при падении BO и запас в RISK-OFF:
@@ -2389,25 +2898,28 @@ def evaluate_order3_basket(
             gv = g_cl + pv_bon - dm_pen
         else:
             gv = g_in
-        return gv, ent_v, cv25_v, qm, fev_v, cev_v, iev_v, dd_m, up_bp_c, dn_bp_c, fl_bp_c, rinv_c, bo_calm_c, bo_drop_c
+        pw_ev = mw.mean(dim=2).transpose(0, 1)  # [C, W]
+        return gv, ent_v, cv25_v, qm, fev_v, cev_v, iev_v, dd_m, up_bp_c, dn_bp_c, fl_bp_c, rinv_c, bo_calm_c, bo_drop_c, drift_ev_c, turn_ev_c, pw_ev
 
-    geo_v, ent_bp_v, cvar25_v, q_mat, full_ev_v, cl_ev_v, inv_ev_v, dd_v, up_bp_v, dn_bp_v, fl_bp_v, rinv_v, bo_calm_v, bo_drop_v = _reduce_terminal_mode(harsh_stress)
+    geo_v, ent_bp_v, cvar25_v, q_mat, full_ev_v, cl_ev_v, inv_ev_v, dd_v, up_bp_v, dn_bp_v, fl_bp_v, rinv_v, bo_calm_v, bo_drop_v, drift_ev_v, turn_ev_v, pw_cl_v = _reduce_terminal_mode(harsh_stress)
     if harsh_stress:
-        cal_geo_v, _, _, _, _, cal_cl_ev_v, _, cal_dd_v, _, _, _, _, _, _ = _reduce_terminal_mode(False)
+        cal_geo_v, _, _, _, _, cal_cl_ev_v, _, cal_dd_v, _, _, _, _, _, _, _, _, pw_cal_v = _reduce_terminal_mode(False)
     else:
-        cal_geo_v, cal_cl_ev_v, cal_dd_v = geo_v, cl_ev_v, dd_v
+        cal_geo_v, cal_cl_ev_v, cal_dd_v, pw_cal_v = geo_v, cl_ev_v, dd_v, pw_cl_v
 
-    # Единый перенос компактной матрицы метрик [C, 26] на CPU:
+    # Единый перенос компактной матрицы метрик [C, 28] на CPU:
     stats_cpu = torch.stack(
         [
             geo_v, ent_bp_v, cvar25_v, q_mat[0], q_mat[2], q_mat[4],
             full_ev_v, cl_ev_v, inv_ev_v, dd_v, fills_v, cancels_v, requeues_v, fqp_v, mi_bits_v, cl_turn_v, cl_work_v,
             cal_geo_v, cal_cl_ev_v, cal_dd_v,
-            up_bp_v, dn_bp_v, fl_bp_v, 100.0 * rinv_v, bo_calm_v, bo_drop_v,
+            up_bp_v, dn_bp_v, fl_bp_v, 100.0 * rinv_v, bo_calm_v, bo_drop_v, drift_ev_v, turn_ev_v,
         ],
         dim=1,
     ).cpu().tolist()
     mp_cpu = mp_bar_mat.cpu().tolist()
+    pw_cl_cpu = pw_cl_v.cpu().tolist()
+    pw_cal_cpu = pw_cal_v.cpu().tolist()
 
     results = []
     for ci in range(C):
@@ -2448,5 +2960,9 @@ def evaluate_order3_basket(
             'risk_inv_pct': round(float(st[23]), 3),
             'bo_calm_fills': round(float(st[24]), 1),
             'bo_drop_fills': round(float(st[25]), 1),
+            'drift_ev_pct': round(float(st[26]), 4),
+            'turnover_ev_pct': round(float(st[27]), 4),
+            'per_win_clean_ev_pct': [float(x) for x in pw_cl_cpu[ci]],
+            'per_win_calib_ev_pct': [float(x) for x in pw_cal_cpu[ci]],
         })
     return results[:orig_c]

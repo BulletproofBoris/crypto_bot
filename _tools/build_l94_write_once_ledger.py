@@ -38,8 +38,8 @@ import sys
 import time
 
 # ЖЁСТКАЯ ИЗОЛЯЦИЯ НА 2-Ю ВИДЕОКАРТУ ДО ИМПОРТА TORCH / XGBOOST / NUMBA!
-os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get("L94_GPU_ID", "1")
-os.environ["CUPY_CACHE_DIR"] = "/home/restorator/crypto_bot/scratch/.cupy_cache"
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", os.environ.get("L94_GPU_ID", "1"))
+os.environ["CUPY_CACHE_DIR"] = "/tmp/crypto_bot_jit/.cupy_cache"
 
 import numpy as np
 import pyarrow as pa
@@ -80,7 +80,7 @@ O2_LEDGER_START = 3016800   # Суб-центовая эра Order-2 (обуча
 EPOCH_STEP = 86400          # Единый синхронный шаг реестра = ровно 24 часа!
 INNER_STOP_LEN = 43200      # 12 часов пред-окно для early_stopping строго левее t_k - H_max!
 TRAIN_LOOKBACK = 432000     # 5 суток чистого обучающего окна левее InnerStop!
-KEEP_RECENT_WINS = 3        # Храним на диске ровно 3 последних окна (.ubj) -> O(1) размер папки models/!
+KEEP_RECENT_WINS = 1        # Храним на диске последнее запечатанное окно + win_live (2 окна .ubj) -> O(1) размер models/!
 
 CLASS_VALS = np.array([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], dtype=np.float32)
 
@@ -628,19 +628,16 @@ def run_step3_assemble_112d_and_wf_o25(manifest: dict) -> None:
     env["PYTHONPATH"] = str(BASE_DIR)
     env["CUDA_VISIBLE_DEVICES"] = os.environ.get("L94_GPU_ID", "1")
 
-    for script_nm in (
-        "_tools/build_hybrid_market_obs_40d.py",
-        "_tools/build_hybrid_market_obs_60d.py",
-        "_tools/build_hybrid_market_obs_72d.py",
-        "_tools/build_hybrid_market_obs_84d.py",
-        "_tools/audit_and_extract_live_impact.py",
-        "_tools/decontaminate_historical_lob.py",
+    for cmd_args in (
+        ["_tools/build_l100_market_obs_128d.py", "--stage", "84d"],
+        ["_tools/audit_and_extract_live_impact.py"],
+        ["_tools/decontaminate_historical_lob.py"],
     ):
         t_s = time.time()
-        rc = subprocess.run([py, script_nm], cwd=str(BASE_DIR), env=env, check=False).returncode
+        rc = subprocess.run([py, *cmd_args], cwd=str(BASE_DIR), env=env, check=False).returncode
         if rc != 0:
-            raise RuntimeError(f"Ошибка при выполнении {script_nm} (rc={rc})")
-        _log(f"  ✅ Выполнен {script_nm} за {time.time()-t_s:.1f}с")
+            raise RuntimeError(f"Ошибка при выполнении {' '.join(cmd_args)} (rc={rc})")
+        _log(f"  ✅ Выполнен {' '.join(cmd_args)} за {time.time()-t_s:.1f}с")
 
     # 2. Посуточный Walk-Forward Order-2.5 (ch[84..87]) БЕЗ in-sample утечки!
     int_data = np.load(CACHE_DIR / "order25_live_interventions.npz")
@@ -736,15 +733,17 @@ def run_step3_assemble_112d_and_wf_o25(manifest: dict) -> None:
         t88.replace(out_88_p)
         _log(f"  ✅ [{tag}] Запечатан честный посуточный Order-2.5 кэш {out_88_p.name}!")
 
-    # 3. Финальная сборка 96D и 112D + очистка промежуточных 40d..88d:
-    for script_fin in ("_tools/build_hybrid_market_obs_96d.py", "_tools/build_hybrid_market_obs_112d.py"):
-        t_s = time.time()
-        rc = subprocess.run([py, script_fin], cwd=str(BASE_DIR), env=env, check=False).returncode
-        if rc != 0:
-            raise RuntimeError(f"Ошибка при выполнении {script_fin} (rc={rc})")
-        _log(f"  ✅ Выполнен {script_fin} за {time.time()-t_s:.1f}с")
+    # 3. Финальная прямая сборка 112D + очистка промежуточных 84d/88d:
+    t_s = time.time()
+    rc = subprocess.run([py, "_tools/build_l100_market_obs_128d.py", "--stage", "112d"], cwd=str(BASE_DIR), env=env, check=False).returncode
+    if rc != 0:
+        raise RuntimeError(f"Ошибка при выполнении build_l100_market_obs_128d.py --stage 112d (rc={rc})")
+    _log(f"  ✅ Выполнен build_l100_market_obs_128d.py --stage 112d за {time.time()-t_s:.1f}с")
 
-    for pat in ("rl_hybrid_market_obs_40d*.npz", "rl_hybrid_market_obs_60d*.npz", "rl_hybrid_market_obs_72d*.npz", "rl_hybrid_market_obs_84d*.npz", "rl_hybrid_market_obs_88d*.npz"):
+    for pat in (
+        "rl_hybrid_market_obs_84d*.npz",
+        "rl_hybrid_market_obs_88d*.npz",
+    ):
         for f in CACHE_DIR.glob(pat):
             f.unlink(missing_ok=True)
 

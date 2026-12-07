@@ -267,7 +267,7 @@ def evaluate_per_regime_dominance(cand_by_reg: dict[str, float], base_by_reg: di
 def run_baseline_h0_audit_on_clean_ledger() -> dict:
     """Прогоняет эталонную несущую H_0 = Live_L92_V1 по всем корзинам C/D/U/Q и Blind OOS на новом запечатанном реестре 112D (строго GPU #1!)."""
     from _tools.fused_order3_clean_tick import evaluate_order3_basket
-    from _tools.train_order3_champion import MultimodalMoEPolicyOrder3
+    from _tools.order3_kernel_trainer_lib import MultimodalMoEPolicyOrder3
 
     assert torch.cuda.device_count() == 1, f"Ожидалась строго 1 GPU (GPU #1), видно: {torch.cuda.device_count()}"
     dev = torch.device("cuda:0")
@@ -297,7 +297,7 @@ def run_baseline_h0_audit_on_clean_ledger() -> dict:
     for wm in ("dec", "raw"):
         is_r = wm == "raw"
         lob = np.load(CACHE_DIR / ("rl_guard_lob_cache_600h_raw_with_self.npz" if is_r else "rl_guard_lob_cache_600h.npz"), mmap_mode="r")
-        mkt = np.load(CACHE_DIR / ("rl_hybrid_market_obs_112d_raw_with_self.npz" if is_r else "rl_hybrid_market_obs_112d.npz"), mmap_mode="r")["market_obs_112d"]
+        mkt = np.load(CACHE_DIR / ("rl_hybrid_market_obs_128d_raw_with_self.npz" if is_r else "rl_hybrid_market_obs_128d.npz"), mmap_mode="r")["market_obs_128d"]
         ts = lob["ts"][SUBCENT_START:]
         q0_u = int(np.datetime64("2026-11-24T17:05:00", "s").astype(np.int64))
         q1_u = int(np.datetime64("2026-11-24T18:10:00", "s").astype(np.int64))
