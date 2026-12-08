@@ -127,10 +127,10 @@ class SafeTradePrivateClient:
             "            sig = hmac.new(S.encode(), (n + K).encode(), hashlib.sha256).hexdigest()\n"
             "            hdr = {'X-Auth-Apikey': K, 'X-Auth-Nonce': n, 'X-Auth-Signature': sig, 'Content-Type': 'application/json'}\n"
             "            if req['method'] == 'GET':\n"
-            "                r = sess.get(req['url'], headers=hdr if req.get('auth', True) else None, timeout=6)\n"
+            "                r = sess.get(req['url'], headers=hdr if req.get('auth', True) else None, timeout=(1.5, 2.5))\n"
             "            else:\n"
             "                body = json.dumps(req['body']) if req.get('body') is not None else None\n"
-            "                r = sess.post(req['url'], headers=hdr, data=body, timeout=6)\n"
+            "                r = sess.post(req['url'], headers=hdr, data=body, timeout=(1.5, 2.5))\n"
             "            if r.status_code in (401, 403, 429) and att < 2:\n"
             "                time.sleep(0.25 * (att + 1))\n"
             "                last_n = max(int(time.time() * 1000), last_n + 5)\n"
@@ -215,9 +215,9 @@ class SafeTradePrivateClient:
                     hdrs = self._auth_headers() if auth else None
                     self._last_dispatch_ts = time.perf_counter()
                 if method == "GET":
-                    r = sess.get(url, headers=hdrs, timeout=6)
+                    r = sess.get(url, headers=hdrs, timeout=(1.5, 2.5))
                 else:
-                    r = sess.post(url, headers=hdrs, data=data_str, timeout=6)
+                    r = sess.post(url, headers=hdrs, data=data_str, timeout=(1.5, 2.5))
                 if r.status_code in (401, 403, 429) and attempt < 2:
                     time.sleep(0.12 * (attempt + 1))
                     with self._req_lock:
@@ -650,6 +650,10 @@ class LiveTriadRLTrader:
                             new_eng.cr2h_ring = old_eng.cr2h_ring
                             new_eng.cr6h_ring = old_eng.cr6h_ring
                             new_eng.pmp30m_ring = old_eng.pmp30m_ring
+                            new_eng.ev_ring = getattr(old_eng, "ev_ring", new_eng.ev_ring)
+                            new_eng._last_ev_raw = getattr(old_eng, "_last_ev_raw", None)
+                            new_eng._last_ev_t = getattr(old_eng, "_last_ev_t", -1)
+                            new_eng._last_ev_mid = getattr(old_eng, "_last_ev_mid", 0.0)
                             new_eng.c2_until = getattr(old_eng, "c2_until", -1)
                             new_eng._pred_warmed = getattr(old_eng, "_pred_warmed", False)
                     else:
@@ -660,10 +664,14 @@ class LiveTriadRLTrader:
                     self.order4_mode = True
                     self.order3_mode = True
                     self.o4_passport_mtime = cur_o4_mt
+                    is_o10 = bool(getattr(new_eng, "enable_order10", False))
                     is_o9 = bool(getattr(new_eng, "enable_order9", False))
                     is_o8 = bool(getattr(new_eng, "enable_order8", False))
                     is_ct = int(getattr(new_eng.params, "enable_calm_turbo", 0)) == 1
-                    if is_o9:
+                    if is_o10:
+                        hl_tag = "HOT-RELOAD ORDER-10 APEX"
+                        hl_desc = f"{new_eng.n_slots}-Slot EVQueue + Bleed={new_eng.en_slow_bleed} + EvSeqW={new_eng.evseq_weight:.2f} + FastNumba"
+                    elif is_o9:
                         hl_tag = "HOT-RELOAD ORDER-9 SOVEREIGN"
                         hl_desc = "160D->38D TeacherBlend 3-Regime + SmartAsk + ShmBus"
                     elif is_o8:
@@ -877,6 +885,9 @@ class LiveTriadRLTrader:
             if b1 > 0:
                 self.peak_bid = max(self.peak_bid, self.avg_entry, b1)
 
+        if pre_fetched_orders is None and time.monotonic() < float(getattr(self, "_api_cooldown_until", 0.0)):
+            return
+
         active_oids = [
             s["id"] for s in (self.bid_slots + self.ask_slots)
             if s.get("id") is not None
@@ -886,16 +897,25 @@ class LiveTriadRLTrader:
             return
 
         oid_map = dict(pre_fetched_orders) if pre_fetched_orders else {}
+        failed_oids: set = set()
         missing_for_open = [oid for oid in active_oids if oid not in oid_map]
         if len(missing_for_open) >= 1:
             try:
                 open_list = self.client.get_open_orders(self.market)
+                self._api_err_streak = 0
                 for o_item in open_list:
                     oid_k = o_item.get("id")
                     if oid_k is not None:
                         oid_map[oid_k] = o_item
-            except Exception:
-                pass
+            except Exception as e_open:
+                msg_o = str(e_open)
+                if any(k in msg_o for k in ("500", "502", "503", "504", "52", "599", "timed out", "timeout", "curl", "connect")):
+                    st_cnt = int(getattr(self, "_api_err_streak", 0)) + 1
+                    self._api_err_streak = st_cnt
+                    cd_s = min(6.0, 1.5 * (1.5 ** max(0, st_cnt - 1)))
+                    self._api_cooldown_until = time.monotonic() + cd_s
+                    print(f"  ⏳ [API CIRCUIT-BREAKER] SafeTrade сбой, пауза синка {cd_s:.1f}s ({msg_o[:75]})", flush=True)
+                    return
 
         still_missing = [oid for oid in active_oids if oid not in oid_map]
         if len(still_missing) > 1:
@@ -907,6 +927,8 @@ class LiveTriadRLTrader:
             for m_oid, m_ord in self._io_pool.map(_fetch_one, still_missing):
                 if m_ord is not None:
                     oid_map[m_oid] = m_ord
+                else:
+                    failed_oids.add(m_oid)
 
         had_any_fill = False
         had_any_change = False
@@ -919,6 +941,8 @@ class LiveTriadRLTrader:
             try:
                 o = oid_map.get(oid)
                 if o is None:
+                    if oid in failed_oids:
+                        continue
                     o = self.client.get_order(oid)
                 filled = float(o.get("filled_amount", 0.0))
                 orig_q = float(o.get("origin_amount", slot.get("qty", 0.0)))
@@ -1016,6 +1040,8 @@ class LiveTriadRLTrader:
             try:
                 o = oid_map.get(oid)
                 if o is None:
+                    if oid in failed_oids:
+                        continue
                     o = self.client.get_order(oid)
                 filled = float(o.get("filled_amount", 0.0))
                 orig_q = float(o.get("origin_amount", slot.get("qty", 0.0)))
@@ -1430,8 +1456,34 @@ class LiveTriadRLTrader:
         self.last_imb10 = float(np.clip((b10_ex - a10_ex) / (b10_ex + a10_ex + 1e-5), -1.0, 1.0))
 
         self.bid_hist_1h.append(b1)
-        h_14400 = max(self.bid_hist_1h)
-        l_14400 = min(self.bid_hist_1h)
+        if getattr(self, "_bid_dq_src", None) is not self.bid_hist_1h or getattr(self, "_bid_dq_prev_len", -1) != len(self.bid_hist_1h) - 1:
+            self._bid_max_dq, self._bid_min_dq = deque(), deque()
+            self._bid_seq = 0
+            for bv_i in self.bid_hist_1h:
+                while self._bid_max_dq and self._bid_max_dq[-1][1] <= bv_i:
+                    self._bid_max_dq.pop()
+                self._bid_max_dq.append((self._bid_seq, bv_i))
+                while self._bid_min_dq and self._bid_min_dq[-1][1] >= bv_i:
+                    self._bid_min_dq.pop()
+                self._bid_min_dq.append((self._bid_seq, bv_i))
+                self._bid_seq += 1
+            self._bid_dq_src = self.bid_hist_1h
+        else:
+            cutoff = self._bid_seq - 14400
+            if self._bid_max_dq and self._bid_max_dq[0][0] <= cutoff:
+                self._bid_max_dq.popleft()
+            if self._bid_min_dq and self._bid_min_dq[0][0] <= cutoff:
+                self._bid_min_dq.popleft()
+            while self._bid_max_dq and self._bid_max_dq[-1][1] <= b1:
+                self._bid_max_dq.pop()
+            self._bid_max_dq.append((self._bid_seq, b1))
+            while self._bid_min_dq and self._bid_min_dq[-1][1] >= b1:
+                self._bid_min_dq.pop()
+            self._bid_min_dq.append((self._bid_seq, b1))
+            self._bid_seq += 1
+        self._bid_dq_prev_len = len(self.bid_hist_1h)
+        h_14400 = self._bid_max_dq[0][1]
+        l_14400 = self._bid_min_dq[0][1]
         pos_14400 = (b1 - l_14400) / max(h_14400 - l_14400, self.tick_size)
         self.last_pos14400 = pos_14400
         self.last_range_pos_4h = float(np.clip(2.0 * pos_14400 - 1.0, -1.0, 1.0))
@@ -1505,7 +1557,7 @@ class LiveTriadRLTrader:
             self.last_bo_imb3 = float(np.clip((bo_bq3 - bo_aq3) / (bo_bq3 + bo_aq3 + 1e-5), -1.0, 1.0))
             self.last_bo_flow_30s = float(np.clip((es["bo_b30"] - es["bo_s30"]) / (es["bo_b30"] + es["bo_s30"] + 1e-5), -1.0, 1.0))
             self.last_bo_ret_30s = float(np.clip(((bo_mid_v - es["bo_m30"]) / bo_mid_v) * 50.0, -2.0, 2.0))
-        self.last_features = r.to_dict()
+        self.last_features = r if isinstance(r, dict) else r.to_dict()
 
 
         obs_stub = getattr(self, "_order3_obs_stub", None)
@@ -1882,10 +1934,10 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
             try:
                 now_t = time.time()
                 need_poll = not (local_depth.exists() and (now_t - local_depth.stat().st_mtime) < 1.2)
-                if need_poll or (trader.client is not None and (now_t - last_keepalive) >= 25.0):
-                    d_res = trader.client.get_depth(trader.market, limit=5 if not need_poll else 100)
+                if need_poll:
+                    d_res = trader.client.get_depth(trader.market, limit=100)
                     last_keepalive = now_t
-                    if need_poll and d_res and d_res.get("bids"):
+                    if d_res and d_res.get("bids"):
                         shared_depth["data"] = d_res
                         shared_depth["ts"] = now_t
             except Exception:
@@ -1934,10 +1986,17 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
         # Пред-инференсная синхронизация исполнений при касании спреда (убирает 2–5с слепоту нейросети после реального филла!):
         if getattr(trader, "order3_mode", False) and is_24s and b1 > 0:
             exec_t_pre = float(getattr(trader, "exec_tick_size", trader.tick_size))
-            touched_b = any(s.get("id") is not None and float(s.get("px", 0.0)) >= b1 - 0.5 * exec_t_pre for s in trader.bid_slots)
-            touched_a = any(s.get("id") is not None and float(s.get("px", 0.0)) <= a1 + 0.5 * exec_t_pre for s in trader.ask_slots)
+            touched_b = any(s.get("id") is not None and float(s.get("px", 0.0)) > b1 - 0.1 * exec_t_pre for s in trader.bid_slots)
+            touched_a = any(s.get("id") is not None and float(s.get("px", 0.0)) < a1 + 0.1 * exec_t_pre for s in trader.ask_slots)
+            cur_bq1_pre = float(getattr(trader, "last_b1_q", 0.0))
+            cur_aq1_pre = float(getattr(trader, "last_a1_q", 0.0))
+            prev_bq1_pre = float(getattr(trader, "_last_pre_bq1", cur_bq1_pre))
+            prev_aq1_pre = float(getattr(trader, "_last_pre_aq1", cur_aq1_pre))
+            trader._last_pre_bq1, trader._last_pre_aq1 = cur_bq1_pre, cur_aq1_pre
+            q_drop = ((prev_bq1_pre - cur_bq1_pre) >= 1.0) or ((prev_aq1_pre - cur_aq1_pre) >= 1.0)
+            has_flow = (float(last_row.get("ST_buy_vol", 0.0) or 0.0) > 0.0) or (float(last_row.get("ST_sell_vol", 0.0) or 0.0) > 0.0)
             since_sync = time.time() - float(getattr(trader, "_last_pre_inf_sync_ts", 0.0))
-            if (touched_b or touched_a) and since_sync >= 0.95:
+            if ((touched_b or touched_a or q_drop or has_flow) and since_sync >= 0.95) or since_sync >= 10.0:
                 trader._last_pre_inf_sync_ts = time.time()
                 trader.sync_live_orders(b1, count_hold=False)
 
@@ -1990,13 +2049,17 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
             g_tag = f"G=[Sw{gp[0]*100:.0f}%|Bl{gp[1]*100:.0f}%|Cr{gp[2]*100:.0f}%|Ex{gp[3]*100:.0f}%]"
             nb_act = sum(1 for s in trader.bid_slots if s.get("id") is not None) if is_24s else (1 if trader.active_bid_id is not None else 0)
             na_act = sum(1 for s in trader.ask_slots if s.get("id") is not None) if is_24s else (1 if trader.active_ask_id is not None else 0)
-            n_cap_sl = 6 if getattr(trader, "order4_mode", False) else 12
+            eng_o4 = getattr(trader, "order4_engine", None)
+            n_cap_sl = int(getattr(eng_o4, "n_slots", 6)) if getattr(trader, "order4_mode", False) else 12
             sl_tag = f"Slots=[B:{nb_act}/{n_cap_sl} A:{na_act}/{n_cap_sl}]"
             p_prec = int(getattr(trader, "price_precision", 4 if coin.lower() == "prl" else 2))
             m_tag = ""
             if getattr(trader, "order4_mode", False):
-                eng_o4 = getattr(trader, "order4_engine", None)
-                if eng_o4 is not None and bool(getattr(eng_o4, "enable_order9", False)):
+                if eng_o4 is not None and bool(getattr(eng_o4, "enable_order10", False)):
+                    r_id = int(getattr(eng_o4, "last_regime_id", 0))
+                    r_lbl = "Bleed" if r_id == 3 else ("Bull" if r_id == 2 else ("Calm" if r_id == 1 else "Storm"))
+                    m_tag = f" M#v10A[{r_lbl}]"
+                elif eng_o4 is not None and bool(getattr(eng_o4, "enable_order9", False)):
                     r_id = int(getattr(eng_o4, "last_regime_id", 0))
                     r_lbl = "Bull" if r_id == 2 else ("Calm" if r_id == 1 else "Storm")
                     m_tag = f" M#v9S[{r_lbl}]"
@@ -2031,10 +2094,12 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
         )
         near_touch = False
         if has_open_orders and is_24s and b1 > 0:
-            near_b = any(s.get("id") is not None and abs(b1 - float(s.get("px", 0.0))) <= b1 * 0.005 for s in trader.bid_slots)
-            near_a = any(s.get("id") is not None and abs(float(s.get("px", 0.0)) - a1) <= a1 * 0.005 for s in trader.ask_slots)
+            near_b = any(s.get("id") is not None and abs(b1 - float(s.get("px", 0.0))) <= b1 * 0.002 for s in trader.bid_slots)
+            near_a = any(s.get("id") is not None and abs(float(s.get("px", 0.0)) - a1) <= a1 * 0.002 for s in trader.ask_slots)
             near_touch = near_b or near_a
-        if (near_touch and step_idx % 2 == 0) or (has_open_orders and step_idx % 5 == 0) or (step_idx % 10 == 0):
+        since_bg_sync = time.time() - float(getattr(trader, "_last_pre_inf_sync_ts", 0.0))
+        if (near_touch and since_bg_sync >= 2.0 and step_idx % 3 == 0) or (has_open_orders and since_bg_sync >= 10.0):
+            trader._last_pre_inf_sync_ts = time.time()
             trader.sync_live_orders(b1, count_hold=False)
         if step_idx % 25 == 0:
             trader.sync_account_balances(b1)
@@ -2042,9 +2107,14 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
             trader.maybe_hot_reload_champion()
 
         if getattr(trader, "order3_mode", False):
-            gate_depth_f = BASE_DIR / "data" / "realtime" / "prlusdt_gate" / "depth_gate.csv"
-            ourbit_depth_f = BASE_DIR / "data" / "realtime" / "prlusdt_ourbit" / "depth_ourbit.csv"
+            from _tools.shm_bbo_bus import _SHM_ROOT
+            gate_depth_f = _SHM_ROOT / "gate.txt"
+            ourbit_depth_f = _SHM_ROOT / "ourbit.txt"
+            shm_st_f = _SHM_ROOT / "safetrade.txt"
+            shm_bo_f = _SHM_ROOT / "bigone.txt"
             last_depth_ns = local_depth.stat().st_mtime_ns if local_depth.exists() else 0
+            last_st_shm_ns = shm_st_f.stat().st_mtime_ns if shm_st_f.exists() else 0
+            last_bo_shm_ns = shm_bo_f.stat().st_mtime_ns if shm_bo_f.exists() else 0
             last_gt_ns = gate_depth_f.stat().st_mtime_ns if gate_depth_f.exists() else 0
             last_ob_ns = ourbit_depth_f.stat().st_mtime_ns if ourbit_depth_f.exists() else 0
             last_rest_ts = float(shared_depth["ts"])
@@ -2052,14 +2122,22 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
                 rem_sec = 1.0 - (time.perf_counter() - t0)
                 if rem_sec <= 0.015:
                     break
-                time.sleep(min(0.04, rem_sec - 0.005))
+                time.sleep(min(0.025, rem_sec - 0.005))
                 if has_open_orders or trader.pos_qty >= 2.005:
                     cur_ns = local_depth.stat().st_mtime_ns if local_depth.exists() else 0
+                    cur_st_shm_ns = shm_st_f.stat().st_mtime_ns if shm_st_f.exists() else 0
+                    cur_bo_shm_ns = shm_bo_f.stat().st_mtime_ns if shm_bo_f.exists() else 0
                     cur_gt_ns = gate_depth_f.stat().st_mtime_ns if gate_depth_f.exists() else 0
                     cur_ob_ns = ourbit_depth_f.stat().st_mtime_ns if ourbit_depth_f.exists() else 0
                     cur_rest_ts = float(shared_depth["ts"])
-                    if cur_ns != last_depth_ns or cur_rest_ts != last_rest_ts or cur_gt_ns != last_gt_ns or cur_ob_ns != last_ob_ns:
+                    if (
+                        cur_ns != last_depth_ns or cur_rest_ts != last_rest_ts
+                        or cur_gt_ns != last_gt_ns or cur_ob_ns != last_ob_ns
+                        or cur_st_shm_ns != last_st_shm_ns or cur_bo_shm_ns != last_bo_shm_ns
+                    ):
                         last_depth_ns = cur_ns
+                        last_st_shm_ns = cur_st_shm_ns
+                        last_bo_shm_ns = cur_bo_shm_ns
                         last_gt_ns = cur_gt_ns
                         last_ob_ns = cur_ob_ns
                         last_rest_ts = cur_rest_ts

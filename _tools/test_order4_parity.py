@@ -29,7 +29,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from _tools.order4_live_bridge import T16_TO_38, _O4_PV, Order4LiveEngine, predict_swiglu16_numpy
-from _tools.order4_optimal_control_engine import SUBCENT_START, compute_order8_trinity_step, compute_order9_sovereign_step
+from _tools.order4_optimal_control_engine import SUBCENT_START, compute_order8_trinity_step, compute_order9_sovereign_step, compute_order10_apex_step
 from _tools.order4_physical_forecaster import build_order4_causal_features
 
 CACHE_DIR = BASE_DIR / "data" / "cache"
@@ -82,7 +82,7 @@ def main() -> None:
     )
 
     eng = Order4LiveEngine()
-    assert eng.enable_order9 and eng.en_smart_ask == 1 and len(eng.models) == 26 and len(eng.dx_models) == 14 and eng.nn_weights is not None
+    assert eng.enable_order10 and eng.en_queue_ev == 1 and eng.en_smart_ask == 1 and len(eng.models) == 26 and len(eng.dx_models) == 14 and eng.nn_weights is not None
     ema_ref = 0.5 * (float(b1[warm_s]) + float(a1[warm_s]))
     for m_idx in range(warm_s, t_eval):
         m_k = 0.5 * (float(b1[m_idx]) + float(a1[m_idx]))
@@ -155,7 +155,22 @@ def main() -> None:
         cross_sig = 0.70 * float(obs128[idx, 103]) + 0.30 * float(obs128[idx, 12])
         imb_top5 = float(obs128[idx, 3])
 
-        if eng.enable_order9:
+        if eng.enable_order10:
+            vc8 = np.array([v_cash[0], 0.0, 0.0, v_cash[1], v_cash[2], v_cash[3], v_cash[4], v_cash[5]], dtype=np.float64)
+            vp8 = np.array([v_pos[0], 0.0, 0.0, v_pos[1], v_pos[2], v_pos[3], v_pos[4], v_pos[5]], dtype=np.float64)
+            va8 = np.array([v_avg[0], 0.0, 0.0, v_avg[1], v_avg[2], v_avg[3], v_avg[4], v_avg[5]], dtype=np.float64)
+            ve8 = np.array([v_entry_t[0], 0, 0, v_entry_t[1], v_entry_t[2], v_entry_t[3], v_entry_t[4], v_entry_t[5]], dtype=np.int64)
+            r10 = compute_order10_apex_step(
+                100000 + k, bi, ai, ema_ref, preds_test_batch[k], np.asarray(l500[idx], dtype=np.float64),
+                cross_sig, imb_top5, rng1h_ref, rng6h_ref, cr2h_ref, cr6h_ref, ret2h_ref, pmp30m_ref,
+                vc8, vp8, va8, ve8, np.zeros(8, dtype=np.float64), -1, 28.0, 0.0010, 0.0001,
+                eng.drops, eng.base_tp_mins, eng.veto_crash, _O4_PV,
+                eng.o6_cfg26, eng.o7_cfg26, eng.bull_cfg10,
+                eng.en_smart_ask, eng.en_subtranche_v0, eng.en_slow_bleed, eng.apex_cfg17,
+            )
+            idx6 = np.array([0, 3, 4, 5, 6, 7], dtype=np.int64)
+            res_sim = (r10[0][idx6], r10[1][idx6], r10[2][idx6], r10[3][idx6], r10[4][idx6])
+        elif eng.enable_order9:
             res_sim = compute_order9_sovereign_step(
                 100000 + k, bi, ai, ema_ref, preds_test_batch[k], np.asarray(l500[idx], dtype=np.float64),
                 cross_sig, imb_top5, rng1h_ref, rng6h_ref, cr2h_ref, cr6h_ref, ret2h_ref, pmp30m_ref,
@@ -178,7 +193,7 @@ def main() -> None:
 
     p50, p95, p99 = np.percentile(lat_ms, [50, 95, 99])
     print("=" * 88)
-    print("🧪 ORDER-9 SOVEREIGN TRUE SIM / LIVE PARITY & LATENCY (160D -> 38D TeacherBlend -> SmartAsk)")
+    print("🧪 ORDER-10 APEX TRUE SIM / LIVE PARITY & LATENCY (160D -> 38D TeacherBlend -> SmartAsk + QueueEV)")
     print("=" * 88)
     print(f"  • Boosters Loaded          : Fast={len(eng.models)} DeepXGB={len(eng.dx_models)} NumPySwiGLU=3seed")
     print(f"  • Max Feature Diff (160D)  : {max_feat_err:.2e} (threshold <= 1e-6)")

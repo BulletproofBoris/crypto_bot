@@ -22,6 +22,13 @@ try:
 except ImportError:
     HAS_CURL_CFFI = False
 import requests
+try:
+    from _tools.shm_bbo_bus import write_shm_onchain
+except Exception:
+    try:
+        from shm_bbo_bus import write_shm_onchain
+    except Exception:
+        def write_shm_onchain(*args, **kwargs): pass
 
 DEFAULT_DATA_DIR = "/opt/crypto_bot/data" if os.path.exists("/opt/crypto_bot") else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 DATA_DIR = os.environ.get("DATA_DIR", DEFAULT_DATA_DIR)
@@ -378,6 +385,10 @@ def collect_prl_onchain():
                 ]
                 with open(PRL_ONCHAIN_CSV, "a", newline="") as f:
                     csv.writer(f).writerow(row)
+                try:
+                    write_shm_onchain(float(height or 0.0), float(mempool or 0.0), float(binfo.get("difficulty") or 0.0), float(binfo.get("whale_volume_5k") or 0.0))
+                except Exception:
+                    pass
                 logger.debug(f"Pearl onchain: height={height}, diff={binfo.get('difficulty')}, mempool={mempool}")
                 return True
     except Exception as e:

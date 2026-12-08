@@ -10,12 +10,18 @@ import traceback
 from curl_cffi import requests
 
 try:
-    from _tools.shm_bbo_bus import write_shm_bbo
+    from _tools.shm_bbo_bus import ShmTradeRingPublisher, write_shm_bbo, write_shm_l2
 except Exception:
     try:
-        from shm_bbo_bus import write_shm_bbo
+        from shm_bbo_bus import ShmTradeRingPublisher, write_shm_bbo, write_shm_l2
     except Exception:
         def write_shm_bbo(*args, **kwargs): pass
+        def write_shm_l2(*args, **kwargs): pass
+        class ShmTradeRingPublisher:
+            def __init__(self, *a, **kw): pass
+            def publish_batch(self, *a, **kw): pass
+
+_SHM_TR_BO = ShmTradeRingPublisher("bigone")
 
 def notify_systemd(state="WATCHDOG=1"):
     """Отправляет сигнал сторожевому таймеру systemd (WatchdogSec)."""
@@ -207,7 +213,15 @@ async def fetch_pair(session, pair_info):
                 try:
                     bq5 = sum(x[1] for x in b_pq[:5])
                     aq5 = sum(x[1] for x in a_pq[:5])
-                    write_shm_bbo("bigone", time.time(), b1_p, b_pq[0][1] if b_pq else 0.0, a1_p, a_pq[0][1] if a_pq else 0.0, bq5, aq5)
+                    now_w = time.time()
+                    write_shm_bbo("bigone", now_w, b1_p, b_pq[0][1] if b_pq else 0.0, a1_p, a_pq[0][1] if a_pq else 0.0, bq5, aq5)
+                    extras = [
+                        deep_bid_vol, deep_ask_vol,
+                        float(max_bid_wall.get("price", b1_p) or b1_p), float(max_bid_wall.get("quantity", 0.0) or 0.0),
+                        float(max_ask_wall.get("price", a1_p) or a1_p), float(max_ask_wall.get("quantity", 0.0) or 0.0),
+                        *cum_b, *cum_a, wb_max[0], wb_max[1], wa_max[0], wa_max[1],
+                    ]
+                    write_shm_l2("bigone", now_w, [x[0] for x in b_pq[:50]], [x[1] for x in b_pq[:50]], [x[0] for x in a_pq[:50]], [x[1] for x in a_pq[:50]], extras)
                 except Exception:
                     pass
 
@@ -222,6 +236,7 @@ async def fetch_pair(session, pair_info):
                 new_trades = [t for t in trades_data if last_id is None or int(t['id']) > last_id]
 
                 if new_trades:
+                    shm_b = []
                     with open(trades_file, "a", newline="") as f:
                         writer = csv.writer(f)
                         for t in new_trades:
@@ -232,6 +247,11 @@ async def fetch_pair(session, pair_info):
                                 t['amount'],
                                 t['taker_side']
                             ])
+                            try:
+                                shm_b.append((time.time(), float(t['price']), float(t['amount']), str(t['taker_side']).strip().upper() in ("BID", "BUY")))
+                            except Exception:
+                                pass
+                    _SHM_TR_BO.publish_batch(shm_b)
                     last_trade_ids[symbol] = int(new_trades[-1]['id'])
 
     except Exception as e:

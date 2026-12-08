@@ -20,9 +20,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from _tools.fast_numba_streamer import FastLastRowFrame, FastNumbaFeatureEngine, TICK_SIZE_PRL
 from _tools.microstructure_features import (
     add_exchange_filter_bank,
     add_cross_exchange_and_macro_filters,
+)
+from _tools.shm_bbo_bus import (
+    read_shm_bbo,
+    read_shm_l2,
+    read_shm_macro,
+    read_shm_onchain,
+    read_shm_trades_delta,
 )
 
 
@@ -94,6 +102,12 @@ class LiveFeatureStreamer:
         self._last_block_height = -1
         self._sec_since_block = 10.0
         self._diff_1h_ago = 0.0
+        self._tail1_cache: dict[str, tuple[int, int, list[str]]] = {}
+        self._shm_l2_ts: dict[str, float] = {}
+        self._shm_onchain_bh: int = -1
+        self._shm_tr_state: dict[str, dict] = {k: {} for k in ("safetrade", "bigone", "gate", "ourbit")}
+        self.use_fast_numba = True
+        self.numba_engine = FastNumbaFeatureEngine(tick_size=TICK_SIZE_PRL if self.coin == "prl" else 0.005)
 
         self._warmup_from_seed_and_rt(seed_df)
 
@@ -102,16 +116,42 @@ class LiveFeatureStreamer:
             return []
         try:
             if n == 1:
-                sz = path.stat().st_size
+                st = path.stat()
+                p_key = str(path)
+                cached = self._tail1_cache.get(p_key)
+                if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                    return cached[2]
+                sz = st.st_size
                 with open(path, "rb") as f:
                     f.seek(max(0, sz - 4096))
                     chunk = f.read().decode("utf-8", errors="ignore")
                 lines = [ln.strip() for ln in chunk.splitlines() if ln.strip() and not ln.startswith("timestamp") and not ln.startswith("id,")]
-                return lines[-1:] if lines else []
+                res = lines[-1:] if lines else []
+                self._tail1_cache[p_key] = (st.st_mtime_ns, sz, res)
+                return res
             out = subprocess.run(["tail", "-n", str(n), str(path)], capture_output=True, text=True, timeout=2).stdout
             return [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith("timestamp") and not ln.startswith("id,")]
         except Exception:
             return []
+
+    def _apply_shm_l2(self, shm_arr: np.ndarray, prefix: str, target_dict: dict, calc_scalars: bool = True) -> None:
+        bp = shm_arr[2:52]
+        bq = shm_arr[52:102]
+        ap = shm_arr[102:152]
+        aq = shm_arr[152:202]
+        for i in range(50):
+            target_dict[f"{prefix}_bid_{i+1}_price"] = float(bp[i])
+            target_dict[f"{prefix}_bid_{i+1}_qty"] = float(bq[i])
+            target_dict[f"{prefix}_ask_{i+1}_price"] = float(ap[i])
+            target_dict[f"{prefix}_ask_{i+1}_qty"] = float(aq[i])
+        target_dict[f"{prefix}_deep_bid_vol"] = float(shm_arr[202])
+        target_dict[f"{prefix}_deep_ask_vol"] = float(shm_arr[203])
+        target_dict[f"{prefix}_max_bid_wall_price"] = float(shm_arr[204] or bp[0])
+        target_dict[f"{prefix}_max_bid_wall_qty"] = float(shm_arr[205])
+        target_dict[f"{prefix}_max_ask_wall_price"] = float(shm_arr[206] or ap[0])
+        target_dict[f"{prefix}_max_ask_wall_qty"] = float(shm_arr[207])
+        if calc_scalars:
+            self._recalc_l2_Book_scalars(target_dict, prefix, bp, bq, ap, aq)
 
     def _parse_50lvl_line(self, line: str, prefix: str, target_dict: dict):
         parts = line.split(",")
@@ -287,7 +327,13 @@ class LiveFeatureStreamer:
 
     def _poll_trades(self, path: Path, prefix: str, d: dict, pos_attr: str, seen_ids: deque, seen_set: set, delta_hist: deque, vol_hist: deque):
         buy_v, sell_v, cnt = 0.0, 0.0, 0
-        if path.exists():
+        shm_v = {"ST": "safetrade", "BO": "bigone", "GATE": "gate", "OUR": "ourbit"}.get(prefix)
+        ok_shm = False
+        if shm_v:
+            ok_shm, s_bv, s_sv, s_cnt, _ = read_shm_trades_delta(shm_v, self._shm_tr_state[shm_v])
+            if ok_shm:
+                buy_v, sell_v, cnt = s_bv, s_sv, s_cnt
+        if (not ok_shm) and path.exists():
             try:
                 sz = path.stat().st_size
                 cur_pos = getattr(self, pos_attr)
@@ -384,12 +430,14 @@ class LiveFeatureStreamer:
         "arb_spread_zscore_", "arb_mid_diff_ticks",
     )
 
-    def _append_row_buffers(self, d: dict):
+    def _append_row_buffers(self, d: dict, replace_last: bool = False):
         self.raw_rows.append(d)
-        self.compact_rows.append({
+        compact = {
             k: v for k, v in d.items()
             if k not in self._DROP_L2_11_50 and not any(m in k for m in self._DERIVED_MARKERS)
-        })
+        }
+        self.compact_rows.append(compact)
+        self.numba_engine.append_row(compact, replace_last=replace_last)
 
     def _warmup_from_seed_and_rt(self, seed_df: pd.DataFrame):
         base_dict = seed_df.iloc[-1].to_dict()
@@ -683,10 +731,16 @@ class LiveFeatureStreamer:
         d["_ts"] = pd.Timestamp(now_s, unit="s", tz="UTC")
         d["_l2_cleaned"] = 0.0
 
-        # 1. Полный 50-уровневый стакан ST из горячего CSV + свежий BBO из REST
-        st_tail = self._tail_lines(self.st_depth_path, n=1)
-        if st_tail:
-            self._parse_50lvl_line(st_tail[-1], "ST", d)
+        # 1. ST стакан: бинарный SHM -> CSV fallback (+ REST)
+        st_shm = read_shm_l2("safetrade")
+        if st_shm is not None:
+            if self._shm_l2_ts.get("ST") != float(st_shm[0]) or rest_depth:
+                self._shm_l2_ts["ST"] = float(st_shm[0])
+                self._apply_shm_l2(st_shm, "ST", d, calc_scalars=not (rest_depth and rest_depth.get("bids")))
+        else:
+            st_tail = self._tail_lines(self.st_depth_path, n=1)
+            if st_tail:
+                self._parse_50lvl_line(st_tail[-1], "ST", d)
 
         bids = rest_depth.get("bids", []) if rest_depth else []
         asks = rest_depth.get("asks", []) if rest_depth else []
@@ -708,30 +762,61 @@ class LiveFeatureStreamer:
 
         # 2. Горячий стакан BigONE + Gate.io + Ourbit + макро Binance + живые сделки
         now_s = int(now_utc.timestamp())
-        bo_tail = self._tail_lines(self.bo_depth_path, n=1)
-        if bo_tail:
-            self._parse_50lvl_line(bo_tail[-1], "BO", d)
-            bo_sec = self._extract_ts_sec(bo_tail[-1].split(",", 1)[0])
-            d["BO_sec_since_tick"] = float(max(0, now_s - bo_sec)) if bo_sec > 0 else 0.0
-        gate_tail = self._tail_lines(self.gate_depth_path, n=1)
-        if gate_tail:
-            self._parse_50lvl_line(gate_tail[-1], "GATE", d)
-            gate_sec = self._extract_ts_sec(gate_tail[-1].split(",", 1)[0])
-            d["GATE_sec_since_tick"] = float(max(0, now_s - gate_sec)) if gate_sec > 0 else 0.0
-        our_tail = self._tail_lines(self.our_depth_path, n=1)
-        if our_tail:
-            self._parse_50lvl_line(our_tail[-1], "OUR", d)
-            our_sec = self._extract_ts_sec(our_tail[-1].split(",", 1)[0])
-            d["OUR_sec_since_tick"] = float(max(0, now_s - our_sec)) if our_sec > 0 else 0.0
-        m_tail = self._tail_lines(self.macro_path, n=1)
-        if m_tail:
-            self._parse_macro_line(m_tail[-1], d)
-        on_tail = self._tail_lines(self.onchain_path, n=1)
-        if on_tail:
-            self._parse_onchain_line(on_tail[-1], d, advance_timer=True)
+        for shm_v, pfx, csv_p in (("bigone", "BO", self.bo_depth_path), ("gate", "GATE", self.gate_depth_path), ("ourbit", "OUR", self.our_depth_path)):
+            arr_s = read_shm_l2(shm_v)
+            if arr_s is not None:
+                w_ts = float(arr_s[0])
+                if self._shm_l2_ts.get(pfx) != w_ts:
+                    self._shm_l2_ts[pfx] = w_ts
+                    self._apply_shm_l2(arr_s, pfx, d, calc_scalars=True)
+                d[f"{pfx}_sec_since_tick"] = float(max(0, now_s - int(arr_s[1]))) if arr_s[1] > 0 else 0.0
+            else:
+                t_lns = self._tail_lines(csv_p, n=1)
+                if t_lns:
+                    self._parse_50lvl_line(t_lns[-1], pfx, d)
+                    v_sec = self._extract_ts_sec(t_lns[-1].split(",", 1)[0])
+                    d[f"{pfx}_sec_since_tick"] = float(max(0, now_s - v_sec)) if v_sec > 0 else 0.0
+        m_shm = read_shm_macro()
+        if m_shm is not None:
+            prev_btc = float(d.get("macro_btc_mid", 0.0) or 0.0)
+            prev_near = float(d.get("macro_near_mid", 0.0) or 0.0)
+            btc_b, btc_a, btc_m, btc_l, near_b, near_a, near_m, near_l, btc_bq, btc_aq, btc_bv, btc_sv, near_bq, near_aq, near_bv, near_sv = m_shm
+            d["macro_btc_bid"], d["macro_btc_ask"], d["macro_btc_mid"], d["macro_btc_last"] = btc_b, btc_a, btc_m, btc_l
+            d["macro_near_bid"], d["macro_near_ask"], d["macro_near_mid"], d["macro_near_last"] = near_b, near_a, near_m, near_l
+            d["macro_btc_bid_qty"], d["macro_btc_ask_qty"], d["macro_btc_buy_vol"], d["macro_btc_sell_vol"] = btc_bq, btc_aq, btc_bv, btc_sv
+            d["macro_near_bid_qty"], d["macro_near_ask_qty"], d["macro_near_buy_vol"], d["macro_near_sell_vol"] = near_bq, near_aq, near_bv, near_sv
+            d["macro_btc_ret_1s"] = (btc_m / prev_btc - 1.0) if prev_btc > 0 else 0.0
+            d["macro_near_ret_1s"] = (near_m / prev_near - 1.0) if prev_near > 0 else 0.0
+            d["macro_btc_bbo_imb"] = (btc_bq - btc_aq) / (btc_bq + btc_aq) if (btc_bq + btc_aq) > 0 else 0.0
+            d["macro_near_bbo_imb"] = (near_bq - near_aq) / (near_bq + near_aq) if (near_bq + near_aq) > 0 else 0.0
         else:
-            self._sec_since_block = min(600.0, self._sec_since_block + 1.0)
-            d["onchain_seconds_since_block"] = float(self._sec_since_block)
+            m_tail = self._tail_lines(self.macro_path, n=1)
+            if m_tail:
+                self._parse_macro_line(m_tail[-1], d)
+
+        on_shm = read_shm_onchain()
+        if on_shm is not None:
+            bh_f, mp_sz, diff, whale_5k = on_shm
+            bh = int(bh_f)
+            if self._last_block_height < 0:
+                self._last_block_height = bh
+            elif bh != self._last_block_height:
+                self._last_block_height = bh
+                self._sec_since_block = 0.0
+            else:
+                self._sec_since_block = min(600.0, self._sec_since_block + 1.0)
+            if self._diff_1h_ago <= 0:
+                self._diff_1h_ago = diff
+            d["onchain_block_height"], d["onchain_seconds_since_block"] = float(bh), float(self._sec_since_block)
+            d["onchain_mempool_size"], d["onchain_difficulty"], d["onchain_whale_volume_5k"] = mp_sz, diff, whale_5k
+            d["onchain_diff_pct_change_1h"] = (diff / self._diff_1h_ago - 1.0) if self._diff_1h_ago > 0 else 0.0
+        else:
+            on_tail = self._tail_lines(self.onchain_path, n=1)
+            if on_tail:
+                self._parse_onchain_line(on_tail[-1], d, advance_timer=True)
+            else:
+                self._sec_since_block = min(600.0, self._sec_since_block + 1.0)
+                d["onchain_seconds_since_block"] = float(self._sec_since_block)
 
         self._poll_trades(self.st_trades_path, "ST", d, "_st_trade_pos", self._seen_st_trade_ids, self._seen_st_trade_set, self.st_delta_hist, self.st_vol_hist)
         self._poll_trades(self.bo_trades_path, "BO", d, "_bo_trade_pos", self._seen_bo_trade_ids, self._seen_bo_trade_set, self.bo_delta_hist, self.bo_vol_hist)
@@ -752,13 +837,19 @@ class LiveFeatureStreamer:
                 q_s = 100.0 / (float(d["ST_eff_sell_vwap_100"]) * 0.999)
                 d["q_prl_accum_gain_100usd"] = q_b - q_s
 
-        if now_s <= prev_s and len(self.raw_rows) > 0:
+        replace_same_sec = (now_s <= prev_s and len(self.raw_rows) > 0)
+        if replace_same_sec:
             self.raw_rows.pop()
             self.compact_rows.pop()
         self._last_step_sec = max(prev_s, now_s)
-        self._append_row_buffers(d)
+        self._append_row_buffers(d, replace_last=replace_same_sec)
 
-        # 3. Векторный расчет банка фильтров W=[5, 20, 60, 300]с на окне буфера (последние 640с достаточно для каскада 300+300с)
+        if self.use_fast_numba:
+            # 3. Мгновенный Numba-расчёт последней строки (< 0.5 мс вместо ~190 мс pandas)
+            row_dict = self.numba_engine.compute_last_dict(d)
+            return FastLastRowFrame(row_dict)
+
+        # Fallback: векторный расчет банка фильтров W=[5, 20, 60, 300]с через pandas
         df_win = self._compute_window_features()
         out_last = df_win.iloc[-1:].fillna(0.0).reset_index(drop=True)
         extra_l2 = {k_l2: float(d.get(k_l2, 0.0) or 0.0) for k_l2 in self._DROP_L2_11_50 if k_l2 not in out_last.columns}
@@ -815,19 +906,23 @@ class LiveFeatureStreamer:
         a1_q = float(last_d.get("ST_ask_1_qty", 0.0))
         bo_b1 = float(last_d.get("BO_bid_1_price", 0.0))
 
-        st_tail = self._tail_lines(self.st_depth_path, n=1)
-        if st_tail:
-            parts = st_tail[-1].split(",")
-            if len(parts) > 103:
-                try:
-                    b1 = float(parts[1] or b1)
-                    b1_q = float(parts[2] or b1_q)
-                    b2 = float(parts[3] or b2)
-                    b2_q = float(parts[4] or b2_q)
-                    a1 = float(parts[101] or a1)
-                    a1_q = float(parts[102] or a1_q)
-                except ValueError:
-                    pass
+        st_shm = read_shm_bbo("safetrade", max_age_s=2.0)
+        if st_shm is not None:
+            b1, b1_q, a1, a1_q = st_shm["b1"], st_shm["bq1"], st_shm["a1"], st_shm["aq1"]
+        else:
+            st_tail = self._tail_lines(self.st_depth_path, n=1)
+            if st_tail:
+                parts = st_tail[-1].split(",")
+                if len(parts) > 103:
+                    try:
+                        b1 = float(parts[1] or b1)
+                        b1_q = float(parts[2] or b1_q)
+                        b2 = float(parts[3] or b2)
+                        b2_q = float(parts[4] or b2_q)
+                        a1 = float(parts[101] or a1)
+                        a1_q = float(parts[102] or a1_q)
+                    except ValueError:
+                        pass
         if rest_depth:
             bids = rest_depth.get("bids", [])
             asks = rest_depth.get("asks", [])
@@ -839,15 +934,26 @@ class LiveFeatureStreamer:
                     a1, a1_q = float(asks[0][0]), float(asks[0][1])
                 except (ValueError, IndexError):
                     pass
-        bo_tail = self._tail_lines(self.bo_depth_path, n=1)
-        if bo_tail:
-            b_parts = bo_tail[-1].split(",")
-            if len(b_parts) > 3:
-                try:
-                    bo_b1 = float(b_parts[1] or bo_b1)
-                except ValueError:
-                    pass
-        return {"b1": b1, "b2": b2, "a1": a1, "b1_q": b1_q, "b2_q": b2_q, "a1_q": a1_q, "bo_b1": bo_b1}
+        bo_shm = read_shm_bbo("bigone", max_age_s=2.5)
+        if bo_shm is not None:
+            bo_b1 = bo_shm["b1"]
+        else:
+            bo_tail = self._tail_lines(self.bo_depth_path, n=1)
+            if bo_tail:
+                b_parts = bo_tail[-1].split(",")
+                if len(b_parts) > 3:
+                    try:
+                        bo_b1 = float(b_parts[1] or bo_b1)
+                    except ValueError:
+                        pass
+        gate_shm = read_shm_bbo("gate", max_age_s=2.5)
+        our_shm = read_shm_bbo("ourbit", max_age_s=2.5)
+        return {
+            "b1": b1, "b2": b2, "a1": a1, "b1_q": b1_q, "b2_q": b2_q, "a1_q": a1_q,
+            "bo_b1": bo_b1,
+            "gate_b1": gate_shm["b1"] if gate_shm else 0.0,
+            "our_b1": our_shm["b1"] if our_shm else 0.0,
+        }
 
 
 

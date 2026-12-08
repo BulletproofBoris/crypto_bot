@@ -97,6 +97,23 @@ class Order4Params:
     pool_v2_frac: float = 0.35
     en_smart_ask: int = 0
     tcn_weight: float = 0.0
+    enable_order10_apex: int = 0
+    evseq_weight: float = 0.0
+    en_subtranche_v0: int = 0
+    en_slow_bleed: int = 0
+    en_queue_ev: int = 0
+    # cfg16:
+    #   [0] w0a, [1] w0b, [2] sub_drop_b_bp, [3] sub_drop_c_bp,
+    #   [4] sub_phase_cd_s, [5] sub_cr_max, [6] sub_knf_max, [7] sub_dip_min,
+    #   [8] bleed_ret2h_th, [9] bleed_ema_th, [10] bleed_q50_th,
+    #   [11] bleed_v0_drop_bp, [12] bleed_dip_min, [13] bleed_hyst_mult, [14] bleed_tp_mult,
+    #   [15] qev_alpha
+    # + qev_escape_mult stored отдельно (или через apex_cfg17):
+    apex_cfg17: tuple[float, ...] = (
+        0.42, 0.32, 16.0, 36.0, 35.0, 0.032, 0.36, 0.35,
+        0.012, 0.0025, 0.0010, 22.0, 0.32, 1.85, 0.80,
+        2.8, 3.2,
+    )
 
 
 @njit(nogil=True)
@@ -637,6 +654,360 @@ def compute_order9_sovereign_step(
 
     regime_id = 2 if use_bull else (1 if use_macro_calm else 0)
     return tb_p, tb_q, hv, ta_p, ta_q, regime_id, float(w_calm), ac
+
+
+@njit(nogil=True)
+def should_cancel_bid_order10(
+    b1: float,
+    tick_size: float,
+    cur_bp: float,
+    tb_p_v: float,
+    tb_q_v: float,
+    hv_v: int,
+    age_b: float,
+    m_age: float,
+    base_hb_v: float,
+    ac_hyst_mult: float,
+    ac_lock_mult: float,
+    qprog_th: float,
+    qsurv_th: float,
+    qp: float,
+    p_qsv: float,
+    v_slot: int,
+    is_v0_locked_pos: bool,
+    regime_id: int,
+    en_slow_bleed: int,
+    bleed_hyst_mult: float,
+    en_queue_ev: int,
+    qev_alpha: float,
+    qev_escape_mult: float,
+) -> tuple[bool, bool]:
+    """Единая для Sim и Live функция отмены бида Order-10 (0.00e+00 паритет)."""
+    urg = (hv_v == 1) or (cur_bp >= b1 + tick_size and False)  # проверка cross оставляется вызывающему (a1 - 0.1*tick)
+    if is_v0_locked_pos:
+        urg = True
+    lk = (qp >= qprog_th) or (p_qsv >= qsurv_th)
+    ehb = base_hb_v * ac_hyst_mult * (ac_lock_mult if lk else 1.0)
+    if en_queue_ev == 1:
+        ehb *= (1.0 + max(0.0, qev_alpha) * (max(0.0, qp) ** 1.3) * (0.4 + max(0.0, p_qsv)))
+    if en_slow_bleed == 1 and regime_id == 3:
+        ehb *= max(1.0, bleed_hyst_mult)
+
+    same_px = abs(tb_p_v - cur_bp) < 0.5 * tick_size
+    rel_diff = abs(tb_p_v - cur_bp) / max(b1, 1e-6)
+    dr = (age_b >= m_age) and (tb_q_v >= 2.0) and (not same_px) and (rel_diff > ehb)
+    if (not dr) and (en_queue_ev == 1) and (regime_id != 2) and (not same_px) and (qp < 0.05) and (age_b >= 3.0 * m_age):
+        if ((b1 - cur_bp) / max(b1, 1e-6)) > max(1.5, qev_escape_mult) * ehb and (tb_q_v >= 2.0):
+            dr = True
+    return urg, dr
+
+
+@njit(nogil=True)
+def compute_order10_apex_step(
+    t_sec: int,
+    b1: float,
+    a1: float,
+    ema_5m: float,
+    pred_row: np.ndarray,
+    l5_row: np.ndarray,
+    cs: float,
+    imb: float,
+    rng1h: float,
+    rng6h: float,
+    cr2h: float,
+    cr6h: float,
+    ret2h: float,
+    pmp30m: float,
+    v_cash8: np.ndarray,
+    v_pos8: np.ndarray,
+    v_avg8: np.ndarray,
+    v_entry8: np.ndarray,
+    obq8: np.ndarray,
+    c2_until: int,
+    profit_bank: float,
+    maker_fee: float,
+    tick_size: float,
+    base_dr6: np.ndarray,
+    base_tp6: np.ndarray,
+    base_vc6: np.ndarray,
+    base_pv: np.ndarray,
+    o6_cfg26: np.ndarray,
+    o7_cfg26: np.ndarray,
+    bull_cfg: np.ndarray,
+    en_smart_ask: int,
+    en_subtranche_v0: int,
+    en_slow_bleed: int,
+    apex_cfg: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
+    """
+    Order-10 Apex решатель (8 слотов V0a/V0b/V0c + V1..V5, 4-я мода SlowBleed):
+      При en_subtranche_v0==0 и en_slow_bleed==0 вырождается в 6-слотовый Order-9 Sovereign (0.00e+00).
+    """
+    tb_p = np.zeros(8, dtype=np.float64)
+    tb_q = np.zeros(8, dtype=np.float64)
+    hv = np.ones(8, dtype=np.int8)
+    ta_p = np.zeros(8, dtype=np.float64)
+    ta_q = np.zeros(8, dtype=np.float64)
+
+    vc6 = np.array([v_cash8[0], v_cash8[3], v_cash8[4], v_cash8[5], v_cash8[6], v_cash8[7]], dtype=np.float64)
+    vp6 = np.array([v_pos8[0], v_pos8[3], v_pos8[4], v_pos8[5], v_pos8[6], v_pos8[7]], dtype=np.float64)
+    va6 = np.array([v_avg8[0], v_avg8[3], v_avg8[4], v_avg8[5], v_avg8[6], v_avg8[7]], dtype=np.float64)
+    ve6 = np.array([v_entry8[0], v_entry8[3], v_entry8[4], v_entry8[5], v_entry8[6], v_entry8[7]], dtype=np.int64)
+    oq6 = np.array([obq8[0], obq8[3], obq8[4], obq8[5], obq8[6], obq8[7]], dtype=np.float64)
+
+    tb6, tq6, hv6, ta6, taq6, regime_id, _, ac = compute_order9_sovereign_step(
+        t_sec, b1, a1, ema_5m, pred_row, l5_row, cs, imb,
+        rng1h, rng6h, cr2h, cr6h, ret2h, pmp30m,
+        vc6, vp6, va6, ve6, oq6, c2_until, profit_bank, maker_fee, tick_size,
+        base_dr6, base_tp6, base_vc6, base_pv, o6_cfg26, o7_cfg26, bull_cfg,
+        0, 0, 0.0, en_smart_ask,
+    )
+
+    # Маппинг: 0 -> 0 (V0a), 1..5 -> 3..7 (V1..V5)
+    tb_p[0], tb_q[0], hv[0], ta_p[0], ta_q[0] = tb6[0], tq6[0], hv6[0], ta6[0], taq6[0]
+    for k in range(1, 6):
+        s_idx = k + 2
+        tb_p[s_idx], tb_q[s_idx], hv[s_idx], ta_p[s_idx], ta_q[s_idx] = tb6[k], tq6[k], hv6[k], ta6[k], taq6[k]
+
+    if b1 <= 1e-4 or a1 <= 1e-4:
+        return tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac
+
+    cr_p = float(pred_row[23]); q50_15m = float(pred_row[8])
+    p_knf = float(pred_row[29]) if len(pred_row) > 29 else 0.0
+    p_adv = float(pred_row[30]) if len(pred_row) > 30 else 0.0
+    p_car = float(pred_row[31]) if len(pred_row) > 31 else 0.0
+    p_d35 = float(pred_row[32]) if len(pred_row) > 32 else 0.0
+    p_bsr = float(pred_row[34]) if len(pred_row) > 34 else 0.0
+    p_rcn = float(pred_row[36]) if len(pred_row) > 36 else 0.0
+    p_blw = float(pred_row[37]) if len(pred_row) > 37 else 0.0
+    p_bas_rev = float(pred_row[25]) if len(pred_row) > 25 else 0.0
+    rip_max = max(float(pred_row[6]), float(pred_row[13]))
+    mid = 0.5 * (b1 + a1); spr_rel = (a1 - b1) / mid; spr_room = max(0.0, a1 - b1 - tick_size)
+
+    # 4-я Мода: Regime 3 — Slow Bleed (строго внутри Macro-Calm при отсутствии бычьего кросс-сигнала)
+    is_slow_bleed = False
+    if en_slow_bleed == 1 and regime_id == 1 and cs < float(base_pv[0]) * 0.90:
+        if (ret2h <= -float(apex_cfg[8])) and (b1 <= ema_5m * (1.0 - float(apex_cfg[9]))) and (q50_15m <= float(apex_cfg[10])):
+            is_slow_bleed = True
+            regime_id = 3
+
+    # Если включены 3 суб-транша V0a/V0b/V0c: рассчитываем Ask для слотов 1, 2 и Bid для 0, 1, 2
+    if en_subtranche_v0 >= 1:
+        ask_uc = float(base_pv[12])
+        if en_smart_ask == 1:
+            flow_1h_buy = max(float(l5_row[15]), 300.0)
+            for s in range(8):
+                if v_pos8[s] >= 2.0 and (t_sec - int(v_entry8[s])) >= 120 and (v_pos8[s] / flow_1h_buy) >= 0.07:
+                    ask_uc = 0.38
+                    break
+        tp0_eff = float(base_tp6[0]) * (float(bull_cfg[3]) if regime_id == 2 else float(ac[15]))
+        for s in (1, 2):
+            if v_pos8[s] >= 2.0:
+                age_p = t_sec - int(v_entry8[s])
+                tp0_s = float(base_pv[9]) if (spr_rel >= float(base_pv[6]) * 0.85 and cs < float(base_pv[0])) else tp0_eff
+                if (age_p > 240 and cs < -0.02) or (age_p > 90 and p_bas_rev >= float(base_pv[11])):
+                    req_tp = a1
+                else:
+                    if regime_id == 1:
+                        tp0_s = min(tp0_s, float(ac[13]) * 1e-4)
+                    elif regime_id == 2 and p_rcn >= float(bull_cfg[5]) and cs >= -0.005:
+                        tp0_s = min(0.035, max(tp0_s, float(bull_cfg[4]) * rip_max))
+                    req_tp = v_avg8[s] * (1.0 + 2.0 * maker_fee + tp0_s)
+                if regime_id == 1 and ta_p[s] < v_avg8[s] * (1.0 + 1.5 * maker_fee) and cr_p < float(o7_cfg26[11]) and p_knf < float(o7_cfg26[22]):
+                    req_tp = max(req_tp, v_avg8[s] * (1.0 + 2.0 * maker_fee + 0.0012))
+                raw_a = max(a1 - ask_uc * spr_room, req_tp)
+                ta_p[s] = max(b1 + tick_size, math.ceil(raw_a / tick_size - 1e-9) * tick_size)
+                ta_q[s] = math.floor(v_pos8[s] * 10000.0) / 10000.0
+
+    # Ограничения Regime 3 Slow Bleed на слоты V0 (0, 1, 2)
+    if is_slow_bleed:
+        tp_mult_bl = float(apex_cfg[14])
+        n_bl_v = 3 if en_subtranche_v0 >= 1 else 1
+        for s in range(n_bl_v):
+            if v_pos8[s] >= 2.0 and ta_q[s] >= 2.0:
+                bl_tp = max(0.0012, float(base_tp6[0]) * tp_mult_bl)
+                bl_ask = max(a1 - 0.16 * spr_room, v_avg8[s] * (1.0 + 2.0 * maker_fee + bl_tp))
+                ta_p[s] = max(b1 + tick_size, min(ta_p[s], math.ceil(bl_ask / tick_size - 1e-9) * tick_size))
+        # Вход V0a только с отступом при сигнале отскока
+        if v_pos8[0] * b1 < 12.0 and v_cash8[0] * 0.99 >= 12.5:
+            if p_d35 >= float(apex_cfg[12]) and cs >= -0.008 and p_knf < 0.42 and cr_p < float(o6_cfg26[10]):
+                ref_bl = min(b1, ema_5m)
+                c0_bl = max(tick_size, math.floor(min(a1 - tick_size, ref_bl * (1.0 - float(apex_cfg[11]) * 1e-4)) / tick_size + 1e-9) * tick_size)
+                qb0_bl = math.floor((v_cash8[0] * 0.99 / (c0_bl * 1.0025)) * 10000.0) / 10000.0
+                if qb0_bl >= 2.0 and qb0_bl * c0_bl >= 12.0:
+                    hv[0], tb_p[0], tb_q[0] = 0, c0_bl, qb0_bl
+            else:
+                hv[0], tb_p[0], tb_q[0] = 1, 0.0, 0.0
+
+    # Ограничение максимального залпа V0a при Dynamic Lot-Cap Overflow (en_subtranche_v0 == 2)
+    if en_subtranche_v0 == 2 and tb_q[0] >= 2.0 and tb_p[0] > tick_size:
+        lot_cap0 = max(250.0, float(apex_cfg[0]) * 1000.0)
+        if tb_q[0] * tb_p[0] > lot_cap0:
+            q0_cap = math.floor((lot_cap0 / (tb_p[0] * 1.0025)) * 10000.0) / 10000.0
+            if q0_cap >= 2.0:
+                tb_q[0] = q0_cap
+
+    if en_subtranche_v0 >= 1:
+        safe_sub = (cr_p < float(apex_cfg[5])) and (p_knf < float(apex_cfg[6])) and (p_adv < 0.72) and (p_blw < float(bull_cfg[8]) if regime_id == 2 else True)
+        if en_subtranche_v0 == 2:
+            # Свободный сверх-потолочный остаток из единого казначейства v_cash8[0]
+            res_b0 = obq8[0] * b1 * 1.0025 if obq8[0] > 1e-6 else (tb_q[0] * tb_p[0] * 1.0025 if tb_q[0] >= 2.0 else 0.0)
+            res_b1_live = obq8[1] * b1 * 1.0025 if obq8[1] > 1e-6 else 0.0
+            res_b2_live = obq8[2] * b1 * 1.0025 if obq8[2] > 1e-6 else 0.0
+            lot_cap_sub = max(180.0, float(apex_cfg[0]) * 1000.0 * max(0.35, min(1.0, float(apex_cfg[1]) * 2.0)))
+            cash1_avail = min(lot_cap_sub, max(0.0, v_cash8[0] - res_b0 - res_b2_live))
+        else:
+            cash1_avail = v_cash8[1]
+
+        if safe_sub and (not is_slow_bleed):
+            step_in_px = min(a1 - tick_size, b1 + (tick_size if (a1 - b1) >= 2.3 * tick_size else 0.0))
+            v0a_busy = (v_pos8[0] * b1 >= 12.0) and ((t_sec - int(v_entry8[0])) >= int(apex_cfg[4])) and (b1 >= v_avg8[0] * 0.9960)
+            v0b_busy = (v_pos8[1] * b1 >= 12.0) and ((t_sec - int(v_entry8[1])) >= int(apex_cfg[4])) and (b1 >= v_avg8[1] * 0.9960)
+            # Sub-tranche V0b (slot 1)
+            if v_pos8[1] * b1 < 12.0 and cash1_avail * 0.99 >= 12.5:
+                px_b = step_in_px if v0a_busy else min(a1 - tick_size, b1 * (1.0 - float(apex_cfg[2]) * 1e-4))
+                c1_sub = max(tick_size, math.floor(px_b / tick_size + 1e-9) * tick_size)
+                q1_sub = math.floor((cash1_avail * 0.99 / (c1_sub * 1.0025)) * 10000.0) / 10000.0
+                if q1_sub >= 2.0 and q1_sub * c1_sub >= 12.0:
+                    hv[1], tb_p[1], tb_q[1] = 0, c1_sub, q1_sub
+            if en_subtranche_v0 == 2:
+                res_b1_eff = res_b1_live if obq8[1] > 1e-6 else (tb_q[1] * tb_p[1] * 1.0025 if tb_q[1] >= 2.0 else 0.0)
+                cash2_avail = min(lot_cap_sub, max(0.0, v_cash8[0] - res_b0 - res_b1_eff))
+            else:
+                cash2_avail = v_cash8[2]
+            # Sub-tranche V0c (slot 2)
+            if v_pos8[2] * b1 < 12.0 and cash2_avail * 0.99 >= 12.5 and (p_d35 >= float(apex_cfg[7]) or (v0a_busy and v0b_busy)):
+                px_c = step_in_px if (v0a_busy and v0b_busy) else min(a1 - tick_size, min(b1, ema_5m) * (1.0 - float(apex_cfg[3]) * 1e-4))
+                c2_sub = max(tick_size, math.floor(px_c / tick_size + 1e-9) * tick_size)
+                q2_sub = math.floor((cash2_avail * 0.99 / (c2_sub * 1.0025)) * 10000.0) / 10000.0
+                if q2_sub >= 2.0 and q2_sub * c2_sub >= 12.0:
+                    hv[2], tb_p[2], tb_q[2] = 0, c2_sub, q2_sub
+        elif safe_sub and is_slow_bleed and (p_d35 >= float(apex_cfg[12])) and (cs >= -0.008):
+            if v_pos8[1] * b1 < 12.0 and cash1_avail * 0.99 >= 12.5:
+                ref_bl = min(b1, ema_5m)
+                c1_bl = max(tick_size, math.floor(min(a1 - tick_size, ref_bl * (1.0 - (float(apex_cfg[11]) + float(apex_cfg[2])) * 1e-4)) / tick_size + 1e-9) * tick_size)
+                q1_bl = math.floor((cash1_avail * 0.99 / (c1_bl * 1.0025)) * 10000.0) / 10000.0
+                if q1_bl >= 2.0 and q1_bl * c1_bl >= 12.0:
+                    hv[1], tb_p[1], tb_q[1] = 0, c1_bl, q1_bl
+
+    return tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac
+
+
+@njit(nogil=True)
+def should_cancel_ask_order11(
+    b1: float,
+    a1: float,
+    tick_size: float,
+    cur_ap: float,
+    ta_p_v: float,
+    ta_q_v: float,
+    v_pos_v: float,
+    age_a: float,
+    qp_ask: float,
+    en_smart_ask: int,
+    en_ask_qev: int,
+    ask_qev_mult: float,
+) -> tuple[bool, bool]:
+    """Единая для Sim и Live функция отмены аска Order-11 (при en_ask_qev==0 == Order-10)."""
+    urg = (v_pos_v < 2.0) or (cur_ap <= b1 + 0.1 * tick_size)
+    if en_ask_qev == 1:
+        base_ha = 0.0055 if (en_smart_ask == 1 and qp_ask >= 0.25) else 0.0025
+        eff_ha = base_ha * (1.0 + max(0.0, ask_qev_mult) * (max(0.0, qp_ask) ** 1.2))
+    else:
+        eff_ha = 0.0055 if (en_smart_ask == 1 and qp_ask >= 0.25) else 0.0025
+    same_a = abs(ta_p_v - cur_ap) < 0.5 * tick_size
+    dr = (age_a >= 35.0) and (ta_q_v >= 2.0) and (not same_a) and ((abs(ta_p_v - cur_ap) / max(a1, 1e-6)) > eff_ha)
+    return urg, dr
+
+
+@njit(nogil=True)
+def compute_order11_step(
+    t_sec: int,
+    b1: float,
+    a1: float,
+    ema_5m: float,
+    pred_row: np.ndarray,
+    l5_row: np.ndarray,
+    cs: float,
+    imb: float,
+    rng1h: float,
+    rng6h: float,
+    cr2h: float,
+    cr6h: float,
+    ret2h: float,
+    pmp30m: float,
+    v_cash8: np.ndarray,
+    v_pos8: np.ndarray,
+    v_avg8: np.ndarray,
+    v_entry8: np.ndarray,
+    obq8: np.ndarray,
+    c2_until: int,
+    profit_bank: float,
+    maker_fee: float,
+    tick_size: float,
+    base_dr6: np.ndarray,
+    base_tp6: np.ndarray,
+    base_vc6: np.ndarray,
+    base_pv: np.ndarray,
+    o6_cfg26: np.ndarray,
+    o7_cfg26: np.ndarray,
+    bull_cfg: np.ndarray,
+    en_smart_ask: int,
+    en_subtranche_v0: int,
+    en_slow_bleed: int,
+    apex_cfg: np.ndarray,
+    o11_cfg12: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
+    """
+    Order-11 Apex+ решатель:
+      - o11_cfg12[5]==1: Dynamic Ask Undercut на базе p_rally_cont_300s & p_blowoff_top_300s.
+      - o11_cfg12[9]==1: Liquidity-Aware Dynamic Lot Sizing (L1/L5 Queue-Cap для $3k-$5k).
+      - При o11_cfg12[5]==0 и o11_cfg12[9]==0 вырождается в Order-10 (0.00e+00).
+    """
+    en_ask_qev = 1 if float(o11_cfg12[5]) > 0.5 else 0
+    en_liq_cap = 2 if float(o11_cfg12[9]) > 1.5 else (1 if float(o11_cfg12[9]) > 0.5 else 0)
+
+    if en_ask_qev == 1 and b1 > 1e-4 and a1 > 1e-4:
+        p_rcn = float(pred_row[36]) if len(pred_row) > 36 else 0.0
+        p_blw = float(pred_row[37]) if len(pred_row) > 37 else 0.0
+        pv_eff = base_pv.copy()
+        uc_base = float(pv_eff[12])
+        if p_blw >= 0.45:
+            uc_base = min(0.45, uc_base * (1.0 + max(0.0, float(o11_cfg12[8]))))
+        elif p_rcn >= float(bull_cfg[5]):
+            uc_base = max(0.0, uc_base * (1.0 - min(0.95, max(0.0, float(o11_cfg12[7])))))
+        pv_eff[12] = uc_base
+    else:
+        pv_eff = base_pv
+
+    tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac = compute_order10_apex_step(
+        t_sec, b1, a1, ema_5m, pred_row, l5_row, cs, imb,
+        rng1h, rng6h, cr2h, cr6h, ret2h, pmp30m,
+        v_cash8, v_pos8, v_avg8, v_entry8, obq8, c2_until, profit_bank, maker_fee, tick_size,
+        base_dr6, base_tp6, base_vc6, pv_eff, o6_cfg26, o7_cfg26, bull_cfg,
+        en_smart_ask, en_subtranche_v0, en_slow_bleed, apex_cfg,
+    )
+
+    if (en_liq_cap == 1 or (en_liq_cap == 2 and regime_id != 2)) and b1 > 1e-4 and a1 > 1e-4 and tb_q[0] >= 2.0 and tb_p[0] > tick_size:
+        depth_prl = max(120.0, float(l5_row[0]) + 0.5 * float(l5_row[1]))
+        depth_usd = depth_prl * b1
+        cap_usd0 = max(295.0, float(o11_cfg12[10]) * depth_usd)
+        raw_usd0 = tb_q[0] * tb_p[0] * (1.0 + maker_fee)
+        if raw_usd0 > cap_usd0:
+            q0_new = math.floor((cap_usd0 / (tb_p[0] * (1.0 + maker_fee))) * 10000.0) / 10000.0
+            if q0_new >= 2.0 and q0_new * tb_p[0] >= 12.0:
+                excess_usd = raw_usd0 - q0_new * tb_p[0] * (1.0 + maker_fee)
+                tb_q[0] = q0_new
+                ov_share = max(0.0, min(0.65, float(o11_cfg12[11])))
+                cr_p = float(pred_row[23]) if len(pred_row) > 23 else 0.0
+                p_knf = float(pred_row[29]) if len(pred_row) > 29 else 0.0
+                if ov_share > 0.01 and cr_p < 0.032 and p_knf < 0.36 and tb_q[3] >= 2.0 and tb_p[3] > tick_size:
+                    add_usd = excess_usd * ov_share
+                    q1_max = math.floor(((v_cash8[3] + add_usd) * 0.99 / (tb_p[3] * (1.0 + maker_fee))) * 10000.0) / 10000.0
+                    if q1_max > tb_q[3]:
+                        tb_q[3] = q1_max
+
+    return tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac
 
 
 @njit(nogil=True)

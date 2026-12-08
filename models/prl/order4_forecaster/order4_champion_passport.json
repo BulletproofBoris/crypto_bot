@@ -1,8 +1,8 @@
 {
-  "version": "order9_sovereign_v1",
+  "version": "order11_apex_v1",
   "feature_dim": 160,
   "forecast_dim": 38,
-  "trained_on_gpu": "Dual RTX 5060 Ti (Order-9 Sovereign: S2_Trinity + SmartAsk + CleanTape Verified)",
+  "trained_on_gpu": "Dual RTX 5060 Ti + 18-Core CEM Order-11 Apex+ (Branch-1 Speedup + Mix_keep_o6_15 + P2_BullPolish + E2_QueueEV)",
   "config": {
     "shares": [0.3167, 0.1368, 0.1485, 0.1422, 0.1333, 0.1225],
     "drops": [0.0, 0.01226, 0.01865, 0.02718, 0.0389, 0.05542],
@@ -33,19 +33,19 @@
     "ct_fill_min": 0.44977,
     "ct_qprog_lock": 0.18603,
     "ct_qsurv_lock": 0.27035,
-    "ct_lock_mult": 2.06325,
+    "ct_lock_mult": 1.99914,
     "ct_min_age_v0": 30,
     "ct_min_age_deep": 173,
     "ct_v0_crash_max": 0.04875,
     "ct_calm_crash_max": 0.02688,
-    "ct_v1_calm_drop_bp": 25.61528,
-    "ct_v0_calm_tp_bp": 50.12331,
-    "ct_hyst_mult": 1.80943,
+    "ct_v1_calm_drop_bp": 25.46669,
+    "ct_v0_calm_tp_bp": 49.16274,
+    "ct_hyst_mult": 1.87142,
     "ct_tp_mult": 0.89922,
     "enable_order8_trinity": 1,
     "o6_cfg26": [
-      0.3167, 0.1368, 0.1485, 0.64205, 0.44977, 0.18603, 0.27035, 2.06325, 30.0, 173.0,
-      0.04875, 0.02688, 25.61528, 50.12331, 1.80943, 0.89922, 1.0, 0.0, 1.0, 0.0,
+      0.3167, 0.1368, 0.1485, 0.64205, 0.44977, 0.18603, 0.27035, 1.99914, 30.0, 173.0,
+      0.04875, 0.02688, 25.46669, 49.16274, 1.87142, 0.89922, 1.0, 0.0, 1.0, 0.0,
       0.99, 0.0, 0.99, 0.99, 0.015, 0.0
     ],
     "o7_cfg26": [
@@ -54,21 +54,37 @@
       0.72731, 0.55425, 0.61613, 0.53823, 0.02176, 0.00103
     ],
     "bull_cfg10": [
-      1.0, 0.012, 0.24, 1.12, 0.35, 0.38, 0.42, 0.65, 0.42, 1.0
+      1.0, 0.012, 0.19224, 1.21219, 0.38152, 0.38617, 0.42974, 0.71684, 0.39695, 1.0
     ],
     "enable_order9_sovereign": 1,
     "en_soft_regime": 0,
     "en_vault_pool": 0,
     "pool_v2_frac": 0.35,
     "en_smart_ask": 1,
-    "tcn_weight": 0.0
+    "tcn_weight": 0.0,
+    "enable_order10_apex": 1,
+    "enable_order11_apex": 1,
+    "o11_candidate": "Mix_keep_o6_15",
+    "evseq_weight": 0.0,
+    "en_subtranche_v0": 0,
+    "en_slow_bleed": 0,
+    "en_queue_ev": 1,
+    "apex_cfg17": [
+      0.42, 0.32, 16.0, 36.0, 35.0, 0.032, 0.36, 0.35,
+      0.012, 0.0025, 0.001, 22.0, 0.32, 1.85, 0.8,
+      0.92538, 8.06134
+    ]
   },
   "blind_21d_metrics_963": {
-    "bull_pure_72h_dec": {"ret_pct": 14.01, "dd_pct": 4.51, "fills": 714, "eta": 89.0},
-    "bull_pure_72h_raw": {"ret_pct": 12.57, "dd_pct": 4.30, "fills": 701, "eta": 88.0},
-    "bull_pd_96h_dec": {"ret_pct": 19.24, "dd_pct": 4.51, "fills": 938, "eta": 89.0},
-    "storm_7d_dec": {"ret_pct": 11.46, "dd_pct": 3.03, "fills": 444, "eta": 94.0},
-    "calm_48h_dec": {"ret_pct": 2.97, "dd_pct": 0.58, "fills": 161, "eta": 92.0},
-    "calm_48h_raw": {"ret_pct": 2.11, "dd_pct": 0.58, "fills": 159, "eta": 87.0}
+    "bull_pure_72h_dec": {"ret_pct": 16.98, "dd_pct": 2.9},
+    "bull_pure_3k_dec": {"ret_pct": 12.79, "dd_pct": 3.3},
+    "bull_pure_5k_dec": {"ret_pct": 9.82, "dd_pct": 2.95},
+    "dev_7d_dec": {"ret_pct": 4.18, "dd_pct": 3.26},
+    "dev_7d_3k_dec": {"ret_pct": 3.86, "dd_pct": 3.44},
+    "storm_7d_dec": {"ret_pct": 11.86, "dd_pct": 3.05},
+    "storm_7d_tclean": {"ret_pct": 12.02, "dd_pct": 3.05},
+    "storm_7d_raw": {"ret_pct": 6.44, "dd_pct": 5.49},
+    "calm_48h_dec": {"ret_pct": 2.75, "dd_pct": 0.79},
+    "b3_fresh_20h_dec": {"ret_pct": 0.25, "dd_pct": 0.52}
   }
 }

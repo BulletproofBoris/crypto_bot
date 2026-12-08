@@ -18,6 +18,13 @@ import os
 import time
 from datetime import datetime
 from curl_cffi.requests import AsyncSession
+try:
+    from _tools.shm_bbo_bus import write_shm_macro
+except Exception:
+    try:
+        from shm_bbo_bus import write_shm_macro
+    except Exception:
+        def write_shm_macro(*args, **kwargs): pass
 
 DATA_DIR = "/opt/crypto_bot/data/realtime/macro_binance"
 CSV_FILE = os.path.join(DATA_DIR, "binance_macro.csv")
@@ -117,6 +124,15 @@ async def writer_loop():
 
                 with open(CSV_FILE, "a", newline="") as f:
                     csv.writer(f).writerow(row)
+                try:
+                    write_shm_macro([
+                        btc['bid'] or 0.0, btc['ask'] or 0.0, btc_mid or 0.0, btc['last'] or 0.0,
+                        near['bid'] or 0.0, near['ask'] or 0.0, near_mid or 0.0, near['last'] or 0.0,
+                        btc['bid_qty'], btc['ask_qty'], btc_buy, btc_sell,
+                        near['bid_qty'], near['ask_qty'], near_buy, near_sell,
+                    ])
+                except Exception:
+                    pass
 
         except Exception as e:
             logger.error(f"Ошибка в writer_loop: {e}")

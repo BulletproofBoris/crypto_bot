@@ -15,12 +15,18 @@ from datetime import datetime, timezone
 from curl_cffi import requests
 
 try:
-    from _tools.shm_bbo_bus import write_shm_bbo
+    from _tools.shm_bbo_bus import ShmTradeRingPublisher, write_shm_bbo, write_shm_l2
 except Exception:
     try:
-        from shm_bbo_bus import write_shm_bbo
+        from shm_bbo_bus import ShmTradeRingPublisher, write_shm_bbo, write_shm_l2
     except Exception:
         def write_shm_bbo(*args, **kwargs): pass
+        def write_shm_l2(*args, **kwargs): pass
+        class ShmTradeRingPublisher:
+            def __init__(self, *a, **kw): pass
+            def publish_batch(self, *a, **kw): pass
+
+_SHM_TR_GATE = ShmTradeRingPublisher("gate")
 
 # Очистка невалидного локального прокси при локальном запуске
 for _var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
@@ -248,7 +254,17 @@ async def fetch_pair(session: requests.AsyncSession, pair_info: dict) -> None:
                 try:
                     bq5 = sum(x[1] for x in b_pq[:5])
                     aq5 = sum(x[1] for x in a_pq[:5])
-                    write_shm_bbo("gate", time.time(), b1_p, b_pq[0][1] if b_pq else 0.0, a1_p, a_pq[0][1] if a_pq else 0.0, bq5, aq5)
+                    now_w = time.time()
+                    write_shm_bbo("gate", now_w, b1_p, b_pq[0][1] if b_pq else 0.0, a1_p, a_pq[0][1] if a_pq else 0.0, bq5, aq5)
+                    extras = [
+                        deep_bid_vol, deep_ask_vol,
+                        float(max_bid_wall[0] if len(max_bid_wall) >= 2 and max_bid_wall[0] else b1_p),
+                        float(max_bid_wall[1] if len(max_bid_wall) >= 2 and max_bid_wall[1] else 0.0),
+                        float(max_ask_wall[0] if len(max_ask_wall) >= 2 and max_ask_wall[0] else a1_p),
+                        float(max_ask_wall[1] if len(max_ask_wall) >= 2 and max_ask_wall[1] else 0.0),
+                        *cum_b, *cum_a, wb_max[0], wb_max[1], wa_max[0], wa_max[1],
+                    ]
+                    write_shm_l2("gate", now_w, [x[0] for x in b_pq[:50]], [x[1] for x in b_pq[:50]], [x[0] for x in a_pq[:50]], [x[1] for x in a_pq[:50]], extras)
                 except Exception:
                     pass
 
@@ -264,6 +280,7 @@ async def fetch_pair(session: requests.AsyncSession, pair_info: dict) -> None:
                 new_trades = [t for t in valid_trades if last_id is None or int(t["id"]) > last_id]
 
                 if new_trades:
+                    shm_g = []
                     with open(trades_file, "a", newline="", encoding="utf-8") as f:
                         writer = csv.writer(f)
                         for t in new_trades:
@@ -274,6 +291,11 @@ async def fetch_pair(session: requests.AsyncSession, pair_info: dict) -> None:
                                 t.get("amount", ""),
                                 str(t.get("side", "")).lower(),
                             ])
+                            try:
+                                shm_g.append((time.time(), float(t.get("price") or 0.0), float(t.get("amount") or 0.0), str(t.get("side", "")).strip().upper() in ("BID", "BUY")))
+                            except Exception:
+                                pass
+                    _SHM_TR_GATE.publish_batch(shm_g)
                     last_trade_ids[symbol] = int(new_trades[-1]["id"])
 
     except Exception as e:

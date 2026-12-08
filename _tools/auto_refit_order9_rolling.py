@@ -46,6 +46,10 @@ def main() -> None:
         if rc_t != 0:
             raise RuntimeError(f"train_order8_live_heads.py failed with rc={rc_t}")
 
+        rc_ev = subprocess.run([sys.executable, str(BASE_DIR / "_tools" / "build_order10_event_seq_dual_gpu.py"), "--live-only"], cwd=str(BASE_DIR), check=False).returncode
+        if rc_ev != 0:
+            raise RuntimeError(f"build_order10_event_seq_dual_gpu.py --live-only failed with rc={rc_ev}")
+
         rc_p = subprocess.run([sys.executable, str(BASE_DIR / "_tools" / "test_order4_parity.py")], cwd=str(BASE_DIR), check=False).returncode
         if rc_p != 0:
             raise RuntimeError(f"test_order4_parity.py Shadow Gate failed with rc={rc_p}")

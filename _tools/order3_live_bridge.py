@@ -11,11 +11,17 @@ Order-3 Continuous RL Live Bridge (100% Data-Driven & Scale-Invariant)
 =============================================================================
 """
 
+from collections import deque
 import math
 import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+try:
+    from _tools.shm_bbo_bus import read_shm_bbo as _read_shm_bbo
+except Exception:
+    _read_shm_bbo = None
 
 import numpy as np
 import torch
@@ -1119,6 +1125,9 @@ def _eval_latest_wf_ubj_live(trader, b1: float, a1: float) -> Tuple[Optional[np.
                         bst25.feature_names = None
                         bst25.set_param({"nthread": 1})
                         o25_models[o25_nm] = bst25
+            from _tools.fast_numba_streamer import compile_xgb_flat_forest
+            ff_x = compile_xgb_flat_forest(o1_models + o1_ext_models + ow_models)
+            ff_x66 = compile_xgb_flat_forest(o2_models + o2_ext_models)
             _LIVE_WF_CACHE.update({
                 "ready": "ok",
                 "xgb": xgb,
@@ -1130,6 +1139,10 @@ def _eval_latest_wf_ubj_live(trader, b1: float, a1: float) -> Tuple[Optional[np.
                 "o2_ext_models": o2_ext_models,
                 "ow_models": ow_models,
                 "o25_models": o25_models,
+                "ff_x": ff_x,
+                "ff_x_out": np.zeros(len(ff_x[-1]), dtype=np.float32),
+                "ff_x66": ff_x66,
+                "ff_x66_out": np.zeros(len(ff_x66[-1]), dtype=np.float32),
                 "c_vals": np.array([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], dtype=np.float32),
             })
         if _LIVE_WF_CACHE.get("ready") != "ok":
@@ -1144,8 +1157,13 @@ def _eval_latest_wf_ubj_live(trader, b1: float, a1: float) -> Tuple[Optional[np.
         conf8 = np.zeros(8, dtype=np.float32)
         tail_skew_20s = 0.0
         alpha_48 = []
-        for hi, bst in enumerate(_LIVE_WF_CACHE["o1_models"]):
-            p_c = bst.inplace_predict(x_row)[0]
+        from _tools.fast_numba_streamer import eval_xgb_flat_forest_f32
+        ff_x, fx_out = _LIVE_WF_CACHE["ff_x"], _LIVE_WF_CACHE["ff_x_out"]
+        eval_xgb_flat_forest_f32(x_row[0], *ff_x, fx_out)
+        xo0, xno = ff_x[7], ff_x[8]
+        n_o1 = len(_LIVE_WF_CACHE["o1_models"])
+        for hi in range(n_o1):
+            p_c = fx_out[int(xo0[hi]) : int(xo0[hi]) + int(xno[hi])]
             ez_h = float(np.dot(p_c, c_vals))
             conf_h = float(1.0 - p_c[3])
             bias_h = float(np.sum(p_c[4:]) - np.sum(p_c[:3]))
@@ -1209,24 +1227,29 @@ def _eval_latest_wf_ubj_live(trader, b1: float, a1: float) -> Tuple[Optional[np.
             min(10.0, sell30 / (bq1 + 50.0)), min(10.0, buy30 / (aq1 + 50.0)), arb_bps,
         ]
         x66 = np.array([lob_18 + alpha_48], dtype=np.float32)
-        r11 = np.array([float(m.inplace_predict(x66)[0]) for m in _LIVE_WF_CACHE["o2_models"]], dtype=np.float32)
+        ff_x66, fx66_out = _LIVE_WF_CACHE["ff_x66"], _LIVE_WF_CACHE["ff_x66_out"]
+        eval_xgb_flat_forest_f32(x66[0], *ff_x66, fx66_out)
+        n_o2 = len(_LIVE_WF_CACHE["o2_models"])
+        r11 = fx66_out[:n_o2].copy()
         _LIVE_WF_CACHE["last_conf8"] = conf8
         _LIVE_WF_CACHE["last_tail_skew_20s"] = tail_skew_20s
         o1_ext_m = _LIVE_WF_CACHE.get("o1_ext_models") or []
         if len(o1_ext_m) == 4:
             ez_e, cf_e, bi_e = [], [], []
-            for bste in o1_ext_m:
-                pe = bste.inplace_predict(x_row)[0]
+            for j_e in range(4):
+                mi_e = n_o1 + j_e
+                pe = fx_out[int(xo0[mi_e]) : int(xo0[mi_e]) + int(xno[mi_e])]
                 ez_e.append(float(np.dot(pe, c_vals)))
                 cf_e.append(float(1.0 - pe[3]))
                 bi_e.append(float(np.sum(pe[4:]) - np.sum(pe[:3])))
             _LIVE_WF_CACHE["last_o1_ext7"] = np.array([ez_e[0], ez_e[1], ez_e[2], ez_e[3], cf_e[1], cf_e[3], bi_e[2]], dtype=np.float32)
         o2_ext_m = _LIVE_WF_CACHE.get("o2_ext_models") or []
         if len(o2_ext_m) == 5:
-            _LIVE_WF_CACHE["last_o2_ext5"] = np.array([float(m.inplace_predict(x66)[0]) for m in o2_ext_m], dtype=np.float32)
+            _LIVE_WF_CACHE["last_o2_ext5"] = fx66_out[n_o2 : n_o2 + 5].copy()
         ow_mods = _LIVE_WF_CACHE.get("ow_models") or []
         if len(ow_mods) == 6:
-            _LIVE_WF_CACHE["last_wave6"] = np.array([float(m.inplace_predict(x_row)[0]) for m in ow_mods], dtype=np.float32)
+            w_off = n_o1 + len(o1_ext_m)
+            _LIVE_WF_CACHE["last_wave6"] = np.array([float(fx_out[int(xo0[w_off + j_w])]) for j_w in range(6)], dtype=np.float32)
         trader.last_p_adverse = float(np.clip(r11[0], 0.0, 1.0))
         trader.last_p_exhaust = float(np.clip(r11[1], 0.0, 1.0))
         trader.last_p_ask_sweep = float(np.clip(r11[2], 0.0, 1.0))
@@ -1242,7 +1265,7 @@ def _eval_latest_wf_ubj_live(trader, b1: float, a1: float) -> Tuple[Optional[np.
         return None, None
 
 
-def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray:
+def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float, skip_fk96: bool = False) -> np.ndarray:
     """
     100% побитовый расчет 44D гибридного вектора рынка (Lesson 35):
     12D SafeTrade LOB/Tape + 10D BigONE LOB/Basis + 12D Risks + 6D O1 Alpha + 4D Anti-FOMO Macro
@@ -1400,7 +1423,10 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
             z[64] = 0.25
             z[65] = 0.25
         now_m = time.time()
-        mh = _LIVE_WF_CACHE.setdefault("mid_hist_3600s", [])
+        mh = _LIVE_WF_CACHE.get("mid_hist_3600s")
+        if mh is None:
+            mh = deque()
+            _LIVE_WF_CACHE["mid_hist_3600s"] = mh
         if not mh:
             bh_warm = list(getattr(trader, "bid_hist_1h", []))[-3600:]
             if len(bh_warm) >= 10:
@@ -1408,15 +1434,29 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
                 n_bh = len(bh_warm)
                 mh.extend((now_m - float(n_bh - i), float(v) + sp_half) for i, v in enumerate(bh_warm))
         mh.append((now_m, st_mid))
-        if len(mh) > 8000 or (mh and (now_m - mh[0][0]) > 7260.0):
-            mh[:] = [x for x in mh if (now_m - x[0]) <= 7205.0]
-        m_5m = next((x[1] for x in reversed(mh) if (now_m - x[0]) >= 299.5), mh[0][1])
-        m_15m = next((x[1] for x in reversed(mh) if (now_m - x[0]) >= 899.5), mh[0][1])
-        m_60m = next((x[1] for x in reversed(mh) if (now_m - x[0]) >= 3599.5), mh[0][1])
-        vals_30m = [x[1] for x in mh if (now_m - x[0]) <= 1799.5] or [st_mid]
-        vals_60m = [x[1] for x in mh if (now_m - x[0]) <= 3599.5] or [st_mid]
-        mn_1800, mx_1800 = min(vals_30m), max(vals_30m)
-        mn_3600, mx_3600 = min(vals_60m), max(vals_60m)
+        while len(mh) > 8000 or (mh and (now_m - mh[0][0]) > 7205.0):
+            mh.popleft()
+        m_5m = mh[0][1]
+        m_15m = mh[0][1]
+        m_60m = mh[0][1]
+        got_5 = got_15 = got_60 = False
+        mn_1800 = mx_1800 = st_mid
+        mn_3600 = mx_3600 = st_mid
+        for t_x, m_x in reversed(mh):
+            age_x = now_m - t_x
+            if not got_5 and age_x >= 299.5:
+                m_5m = m_x; got_5 = True
+            if not got_15 and age_x >= 899.5:
+                m_15m = m_x; got_15 = True
+            if not got_60 and age_x >= 3599.5:
+                m_60m = m_x; got_60 = True
+                break
+            if age_x <= 1799.5:
+                if m_x < mn_1800: mn_1800 = m_x
+                if m_x > mx_1800: mx_1800 = m_x
+            if age_x <= 3599.5:
+                if m_x < mn_3600: mn_3600 = m_x
+                if m_x > mx_3600: mx_3600 = m_x
         rng_1h = max(mx_3600 - mn_3600, st_mid * 0.005)
         z[66] = float(math.tanh((st_mid / max(m_5m, 1e-4) - 1.0) * 25.0))
         z[67] = float(math.tanh((st_mid / max(m_15m, 1e-4) - 1.0) * 16.0))
@@ -1452,8 +1492,12 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
                 l1_u = max(20.0, float(bq10_l[0]) * b1_c if len(bq10_l) > 0 else 20.0)
                 t5_u = max(50.0, float(np.sum(bq10_l * bp10_l)) if len(bq10_l) == len(bp10_l) else l1_u)
                 sp_s = float(np.clip(((a1_c - b1_c) / b1_c * 10000.0) / 30.0, 0.0, 4.0))
-                z84_row = z[:84].reshape(1, 84)
-                q_2row = np.zeros((2, 90), dtype=np.float32)
+                q_2row = _LIVE_WF_CACHE.get("_o25_q2_buf")
+                if q_2row is None:
+                    q_2row = np.zeros((2, 90), dtype=np.float32)
+                    _LIVE_WF_CACHE["_o25_q2_buf"] = q_2row
+                else:
+                    q_2row.fill(0.0)
                 q_2row[0, :84] = z[:84]
                 q_2row[0, 86] = math.log1p(40.0) / 6.0
                 q_2row[0, 87] = min(10.0, 40.0 / l1_u) / 3.0
@@ -1464,12 +1508,12 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
                 q_2row[1, 87] = min(10.0, 250.0 / l1_u) / 3.0
                 q_2row[1, 88] = min(5.0, 250.0 / t5_u)
                 q_2row[1, 89] = sp_s
-                p_imp2 = o25_m["order25_bot_impact"].predict(xgb_mod.DMatrix(q_2row))
-                dm84 = xgb_mod.DMatrix(z84_row)
+                z84_row = q_2row[:1, :84]
+                p_imp2 = o25_m["order25_bot_impact"].inplace_predict(q_2row)
                 z[84] = float(np.clip(p_imp2[0], 0.0, 1.0))
                 z[85] = float(np.clip(p_imp2[1], 0.0, 1.0))
-                z[86] = float(np.clip(o25_m["order25_buy_trap_3m"].predict(dm84)[0], 0.0, 1.0))
-                z[87] = float(np.clip(o25_m["order25_sell_regret_3m"].predict(dm84)[0], 0.0, 1.0))
+                z[86] = float(np.clip(o25_m["order25_buy_trap_3m"].inplace_predict(z84_row)[0], 0.0, 1.0))
+                z[87] = float(np.clip(o25_m["order25_sell_regret_3m"].inplace_predict(z84_row)[0], 0.0, 1.0))
             except Exception:
                 z[84], z[85], z[86], z[87] = 0.35, 0.36, 0.15, 0.33
         else:
@@ -1477,21 +1521,48 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
 
     if MKT_DIM_ORDER3 >= 94:
         now_m94 = time.time()
-        mh94 = _LIVE_WF_CACHE.get("mid_hist_3600s") or [(now_m94, st_mid)]
-        m_30m = next((x[1] for x in reversed(mh94) if (now_m94 - x[0]) >= 1799.5), mh94[0][1])
-        vals_cur_15m = [x[1] for x in mh94 if (now_m94 - x[0]) <= 899.5] or [st_mid]
-        vals_prv_15m = [x[1] for x in mh94 if 899.5 < (now_m94 - x[0]) <= 1799.5] or vals_cur_15m
-        mean_15m = sum(vals_cur_15m) / float(len(vals_cur_15m))
-        mx_cur_15m = max(vals_cur_15m)
-        mx_prv_15m = max(vals_prv_15m)
+        mh94 = _LIVE_WF_CACHE.get("mid_hist_3600s")
+        if not mh94:
+            mh94 = deque([(now_m94, st_mid)])
+        m_30m = mh94[0][1]
+        m_120m = mh94[0][1]
+        got_30 = got_120 = False
+        sum_cur_15m = 0.0
+        cnt_cur_15m = 0
+        mx_cur_15m = -1e18
+        mx_prv_15m = -1e18
+        for t_x, m_x in reversed(mh94):
+            age_x = now_m94 - t_x
+            if age_x <= 899.5:
+                sum_cur_15m += m_x
+                cnt_cur_15m += 1
+                if m_x > mx_cur_15m: mx_cur_15m = m_x
+            elif age_x <= 1799.5:
+                if m_x > mx_prv_15m: mx_prv_15m = m_x
+            if not got_30 and age_x >= 1799.5:
+                m_30m = m_x; got_30 = True
+            if age_x >= 7199.5:
+                m_120m = m_x; got_120 = True
+                break
+        mean_15m = (sum_cur_15m / float(cnt_cur_15m)) if cnt_cur_15m > 0 else st_mid
+        if cnt_cur_15m == 0:
+            mx_cur_15m = st_mid
+        if mx_prv_15m < -1e17:
+            mx_prv_15m = mx_cur_15m
         z[88] = float(math.tanh((st_mid / max(m_30m, 1e-4) - 1.0) * 12.0))
         z[89] = float(math.tanh(((st_mid - mean_15m) / st_mid) * 25.0))
         z[90] = float(math.tanh(((mx_prv_15m - mx_cur_15m) / st_mid) * 25.0))
 
-        fh1800 = _LIVE_WF_CACHE.setdefault("flow_hist_1800s", [])  # прогревается при старте демона из trades.csv (live_rl_trader.py)
+        fh1800 = _LIVE_WF_CACHE.get("flow_hist_1800s")
+        if fh1800 is None:
+            fh1800 = deque()
+            _LIVE_WF_CACHE["flow_hist_1800s"] = fh1800
+        elif isinstance(fh1800, list):
+            fh1800 = deque(fh1800)
+            _LIVE_WF_CACHE["flow_hist_1800s"] = fh1800
         last_ts1800 = float(_LIVE_WF_CACHE.get("last_fh1800_ts", 0.0))
-        fh_ts_live = list(getattr(trader, "flow_ts_hist_30s", []))
-        fh_old_live = list(getattr(trader, "flow_hist_10s", []))
+        fh_ts_live = getattr(trader, "flow_ts_hist_30s", ())
+        fh_old_live = getattr(trader, "flow_hist_10s", ())
         if fh_ts_live:
             for it_f in fh_ts_live:
                 ts_v = float(it_f[0])
@@ -1506,42 +1577,30 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
                     fh1800.append((ts_v, max(0.0, float(it_f[2])), max(0.0, float(it_f[3]))))
                     last_ts1800 = ts_v
             _LIVE_WF_CACHE["last_fh1800_ts"] = last_ts1800
-        if len(fh1800) > 8000 or (fh1800 and (now_m94 - fh1800[0][0]) > 7260.0):
-            fh1800[:] = [x for x in fh1800 if (now_m94 - x[0]) <= 7205.0]
-        b5 = sum(x[1] for x in fh1800 if (now_m94 - x[0]) <= 299.5)
-        s5 = sum(x[2] for x in fh1800 if (now_m94 - x[0]) <= 299.5)
-        b15 = sum(x[1] for x in fh1800 if (now_m94 - x[0]) <= 899.5)
-        s15 = sum(x[2] for x in fh1800 if (now_m94 - x[0]) <= 899.5)
-        b30 = sum(x[1] for x in fh1800 if (now_m94 - x[0]) <= 1799.5)
-        s30 = sum(x[2] for x in fh1800 if (now_m94 - x[0]) <= 1799.5)
+        while len(fh1800) > 8000 or (fh1800 and (now_m94 - fh1800[0][0]) > 7205.0):
+            fh1800.popleft()
+        b5 = s5 = b15 = s15 = b30 = s30 = b120 = s120 = 0.0
+        for t_f, bv_f, sv_f in reversed(fh1800):
+            age_f = now_m94 - t_f
+            if age_f > 7199.5:
+                break
+            b120 += bv_f; s120 += sv_f
+            if age_f <= 1799.5:
+                b30 += bv_f; s30 += sv_f
+                if age_f <= 899.5:
+                    b15 += bv_f; s15 += sv_f
+                    if age_f <= 299.5:
+                        b5 += bv_f; s5 += sv_f
         z[91] = float(np.clip((b5 - s5) / (b5 + s5 + 50.0), -1.0, 1.0))
         z[92] = float(np.clip((b15 - s15) / (b15 + s15 + 150.0), -1.0, 1.0))
         z[93] = float(np.clip((b30 - s30) / (b30 + s30 + 300.0), -1.0, 1.0))
         if MKT_DIM_ORDER3 >= 96:
-            m_120m = next((x[1] for x in reversed(mh94) if (now_m94 - x[0]) >= 7199.5), mh94[0][1])
-            b120 = sum(x[1] for x in fh1800 if (now_m94 - x[0]) <= 7199.5)
-            s120 = sum(x[2] for x in fh1800 if (now_m94 - x[0]) <= 7199.5)
             z[94] = float(math.tanh((st_mid / max(m_120m, 1e-4) - 1.0) * 8.0))
             z[95] = float(np.clip((b120 - s120) / (b120 + s120 + 1000.0), -1.0, 1.0))
 
     if MKT_DIM_ORDER3 >= 112:
         now_v8 = float(getattr(trader, "now_ts_override", None) or time.time())
         rt_dir = Path(getattr(trader, "rt_dir_override", None) or (BASE_DIR / "data" / "realtime"))
-
-        def _tail_csv_last(fp: Path, n_bytes: int = 8192) -> list[str]:
-            if not fp.exists():
-                return []
-            try:
-                sz = fp.stat().st_size
-                with open(fp, "rb") as rf:
-                    if sz > n_bytes:
-                        rf.seek(sz - n_bytes)
-                        lines = rf.read().decode("utf-8", errors="ignore").splitlines()[1:]
-                    else:
-                        lines = rf.read().decode("utf-8", errors="ignore").splitlines()
-                return [x for x in lines if x and not x.startswith("timestamp") and not x.startswith("id,")]
-            except Exception:
-                return []
 
         def _parse_ts_any(s_raw: str) -> float:
             try:
@@ -1663,27 +1722,45 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
             z[100] = float(math.tanh((ob_mid_v / max(ob_p15, 1e-4) - 1.0) * 40.0))
 
         def _live_trades_cvd(fp_tr: Path) -> tuple[float, float]:
-            tr_lns = _tail_csv_last(fp_tr, 24576)
-            b60, s60, b300, s300 = 0.0, 0.0, 0.0, 0.0
-            for ln in tr_lns:
-                ps = ln.split(",")
-                if len(ps) >= 5:
-                    ts_t = _parse_ts_any(ps[1])
-                    age_t = now_v8 - ts_t
-                    if 0.0 <= age_t <= 300.5:
+            tr_cache = _LIVE_WF_CACHE.setdefault("_tr_cvd_cache", {})
+            key_t = str(fp_tr)
+            if not fp_tr.exists():
+                return 0.0, 0.0
+            try:
+                st_tr = fp_tr.stat()
+                sig_t = (st_tr.st_mtime_ns, st_tr.st_size)
+            except Exception:
+                sig_t = None
+            cached_t = tr_cache.get(key_t)
+            if cached_t is not None and sig_t is not None and cached_t[0] == sig_t:
+                parsed_rows = cached_t[1]
+            else:
+                tr_lns = _tail_csv_last(fp_tr, 24576)
+                parsed_rows = []
+                for ln in tr_lns:
+                    ps = ln.split(",")
+                    if len(ps) >= 5:
+                        ts_t = _parse_ts_any(ps[1])
                         try:
                             q_t = max(0.0, float(ps[3]))
                         except Exception:
                             continue
                         is_b = ps[4].strip().lower() in ("buy", "bid", "b")
-                        if is_b:
-                            b300 += q_t
-                            if age_t <= 60.5:
-                                b60 += q_t
-                        else:
-                            s300 += q_t
-                            if age_t <= 60.5:
-                                s60 += q_t
+                        parsed_rows.append((ts_t, q_t, is_b))
+                if sig_t is not None:
+                    tr_cache[key_t] = (sig_t, parsed_rows)
+            b60 = s60 = b300 = s300 = 0.0
+            for ts_t, q_t, is_b in parsed_rows:
+                age_t = now_v8 - ts_t
+                if 0.0 <= age_t <= 300.5:
+                    if is_b:
+                        b300 += q_t
+                        if age_t <= 60.5:
+                            b60 += q_t
+                    else:
+                        s300 += q_t
+                        if age_t <= 60.5:
+                            s60 += q_t
             return float(np.clip((b60 - s60) / (b60 + s60 + 200.0), -1.0, 1.0)), float(np.clip((b300 - s300) / (b300 + s300 + 800.0), -1.0, 1.0))
 
         z[98], z[99] = _live_trades_cvd(rt_dir / "prlusdt_gate" / "trades_gate.csv")
@@ -1756,24 +1833,33 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float) -> np.ndarray
             z[126] = z[83]
             z[127] = float(max(z[31], z[79], z[80]))
 
-    return _append_l103_full_knowledge_and_l500_live(z, trader, b1, a1)
+    return _append_l103_full_knowledge_and_l500_live(z, trader, b1, a1, skip_fk96=skip_fk96)
 
 
 _L103_WHITE_CACHE: Dict[str, Any] = {"ready": False, "ema_ts": 0.0, "sell_1h": 30000.0, "buy_1h": 15000.0, "tot_24h": 1400000.0, "last_warn_ts": 0.0}
+_TAIL_CSV_CACHE: Dict[tuple[str, int], tuple[tuple[int, int], list[str]]] = {}
 
 
 def _tail_csv_last(fp: Path, n_bytes: int = 8192) -> list[str]:
     if not fp.exists():
         return []
     try:
-        sz = fp.stat().st_size
+        st = fp.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        key = (str(fp), int(n_bytes))
+        cached = _TAIL_CSV_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        sz = st.st_size
         with open(fp, "rb") as rf:
             if sz > n_bytes:
                 rf.seek(sz - n_bytes)
                 lines = rf.read().decode("utf-8", errors="ignore").splitlines()[1:]
             else:
                 lines = rf.read().decode("utf-8", errors="ignore").splitlines()
-        return [x for x in lines if x and not x.startswith("timestamp") and not x.startswith("id,")]
+        out = [x for x in lines if x and not x.startswith("timestamp") and not x.startswith("id,")]
+        _TAIL_CSV_CACHE[key] = (sig, out)
+        return out
     except Exception:
         return []
 
@@ -1818,7 +1904,7 @@ def _parse_l500_223_line(ps: list[str], fallback_b1: float) -> dict[str, float]:
     }
 
 
-def _append_l103_full_knowledge_and_l500_live(z_128: np.ndarray, trader, b1: float, a1: float) -> np.ndarray:
+def _append_l103_full_knowledge_and_l500_live(z_128: np.ndarray, trader, b1: float, a1: float, skip_fk96: bool = False) -> np.ndarray:
     """Дополняет 128D вектор до 240D = [z_128, fk_96 (Rank-Gauss + ZCA-96D), l500_safetrade_16d]."""
     w_pt = BASE_DIR / "models/prl/l103_whitener_live.pt"
     if not w_pt.exists():
@@ -1869,16 +1955,40 @@ def _append_l103_full_knowledge_and_l500_live(z_128: np.ndarray, trader, b1: flo
             )
 
         rt_dir = Path(getattr(trader, "rt_dir_override", None) or (BASE_DIR / "data" / "realtime"))
-        v_files = {
-            "safetrade": rt_dir / "prlusdt" / "depth.csv",
-            "gate": rt_dir / "prlusdt_gate" / "depth_gate.csv",
-            "ourbit": rt_dir / "prlusdt_ourbit" / "depth_ourbit.csv",
-            "bigone": rt_dir / "prlusdt_bigone" / "depth_bigone.csv",
-        }
+        if skip_fk96:
+            v_files = {"safetrade": rt_dir / "prlusdt" / "depth.csv"}
+        else:
+            v_files = {
+                "safetrade": rt_dir / "prlusdt" / "depth.csv",
+                "gate": rt_dir / "prlusdt_gate" / "depth_gate.csv",
+                "ourbit": rt_dir / "prlusdt_ourbit" / "depth_ourbit.csv",
+                "bigone": rt_dir / "prlusdt_bigone" / "depth_bigone.csv",
+            }
         v_maps: dict[str, dict[str, np.ndarray]] = {}
         raw_feats = getattr(trader, "last_features", None) or {}
+        from _tools.shm_bbo_bus import read_shm_l2 as _read_shm_l2
         for vn, vfp in v_files.items():
-            if vfp.exists():
+            shm_v = _read_shm_l2(vn)
+            if shm_v is not None:
+                v_maps[vn] = {
+                    "cum_bid_05pct": np.array([float(shm_v[208])], dtype=np.float32), "cum_bid_1pct": np.array([float(shm_v[209])], dtype=np.float32),
+                    "cum_bid_2pct": np.array([float(shm_v[210])], dtype=np.float32), "cum_bid_3pct": np.array([float(shm_v[211])], dtype=np.float32),
+                    "cum_bid_4pct": np.array([float(shm_v[212])], dtype=np.float32), "cum_bid_6pct": np.array([float(shm_v[213])], dtype=np.float32),
+                    "cum_bid_10pct": np.array([float(shm_v[214])], dtype=np.float32),
+                    "cum_ask_05pct": np.array([float(shm_v[215])], dtype=np.float32), "cum_ask_1pct": np.array([float(shm_v[216])], dtype=np.float32),
+                    "cum_ask_2pct": np.array([float(shm_v[217])], dtype=np.float32), "cum_ask_3pct": np.array([float(shm_v[218])], dtype=np.float32),
+                    "cum_ask_5pct": np.array([float(shm_v[219])], dtype=np.float32),
+                    "work_bid_wall_price": np.array([float(shm_v[220] or shm_v[2])], dtype=np.float32), "work_bid_wall_qty": np.array([float(shm_v[221])], dtype=np.float32),
+                    "work_ask_wall_price": np.array([float(shm_v[222] or shm_v[102])], dtype=np.float32), "work_ask_wall_qty": np.array([float(shm_v[223])], dtype=np.float32),
+                }
+                if not skip_fk96:
+                    v_maps[vn].update({
+                        "bid_1_price": np.array([float(shm_v[2])], dtype=np.float32), "ask_1_price": np.array([float(shm_v[102])], dtype=np.float32),
+                        "deep_bid_vol": np.array([float(shm_v[202])], dtype=np.float32), "deep_ask_vol": np.array([float(shm_v[203])], dtype=np.float32),
+                        "max_bid_wall_price": np.array([float(shm_v[204] or shm_v[2])], dtype=np.float32), "max_bid_wall_qty": np.array([float(shm_v[205])], dtype=np.float32),
+                        "max_ask_wall_price": np.array([float(shm_v[206] or shm_v[102])], dtype=np.float32), "max_ask_wall_qty": np.array([float(shm_v[207])], dtype=np.float32),
+                    })
+            elif vfp.exists():
                 lns = _tail_csv_last(vfp, 6144)
                 ps = lns[-1].split(",") if lns else []
                 d1 = _parse_l500_223_line(ps, float(b1))
@@ -1992,35 +2102,38 @@ def _append_l103_full_knowledge_and_l500_live(z_128: np.ndarray, trader, b1: flo
         buy_1h_arr = np.array([max(300.0, float(_L103_WHITE_CACHE["buy_1h"]))], dtype=np.float32)
         tot_24h_arr = np.array([max(10000.0, float(_L103_WHITE_CACHE["tot_24h"]))], dtype=np.float32)
 
-        stat_cols = _L103_WHITE_CACHE["stat_cols"]
-        x_425 = np.array([float(raw_feats.get(c, 0.0) or 0.0) for c in stat_cols], dtype=np.float32)
-        x_425 = np.nan_to_num(x_425, nan=0.0, posinf=0.0, neginf=0.0)
-        on_tr_1h = np.array([float(raw_feats.get("onchain_transfer_vol_sum_1h", 0.0) or 0.0)], dtype=np.float32)
+        if skip_fk96:
+            fk_96 = np.zeros(96, dtype=np.float32)
+        else:
+            stat_cols = _L103_WHITE_CACHE["stat_cols"]
+            x_425 = np.array([float(raw_feats.get(c, 0.0) or 0.0) for c in stat_cols], dtype=np.float32)
+            x_425 = np.nan_to_num(x_425, nan=0.0, posinf=0.0, neginf=0.0)
+            on_tr_1h = np.array([float(raw_feats.get("onchain_transfer_vol_sum_1h", 0.0) or 0.0)], dtype=np.float32)
 
-        from _tools.build_l103_full_knowledge_state import compute_72d_l500_physical_features
-        x_72, _ = compute_72d_l500_physical_features(v_maps, sell_1h_arr, buy_1h_arr, tot_24h_arr, on_tr_1h)
-        x_625 = np.concatenate([x_425, x_72[0], z_128[:128].astype(np.float32)], axis=0)
+            from _tools.build_l103_full_knowledge_state import compute_72d_l500_physical_features
+            x_72, _ = compute_72d_l500_physical_features(v_maps, sell_1h_arr, buy_1h_arr, tot_24h_arr, on_tr_1h)
+            x_625 = np.concatenate([x_425, x_72[0], z_128[:128].astype(np.float32)], axis=0)
 
-        z_rg = np.zeros_like(x_625, dtype=np.float32)
-        for j, tbl in enumerate(_L103_WHITE_CACHE["tables"]):
-            xj = float(x_625[j])
-            if tbl is None:
-                if abs(xj) > 1e-12:
-                    z_rg[j] = math.copysign(min(3.8, max(1.8, 1.8 + 0.5 * math.log1p(abs(xj)))), xj)
-            else:
-                uv, uz, sp_f = tbl
-                if sp_f > 0.5 and abs(xj) < 1e-12:
-                    z_rg[j] = 0.0
-                elif xj > float(uv[-1]):
-                    sc = max(float(uv[-1] - uv[max(0, len(uv) - 3)]), 1e-6)
-                    z_rg[j] = min(3.8, float(uz[-1]) + 0.35 * math.log1p((xj - float(uv[-1])) / sc))
-                elif xj < float(uv[0]):
-                    sc = max(float(uv[min(len(uv) - 1, 2)] - uv[0]), 1e-6)
-                    z_rg[j] = max(-3.8, float(uz[0]) - 0.35 * math.log1p((float(uv[0]) - xj) / sc))
+            z_rg = np.zeros_like(x_625, dtype=np.float32)
+            for j, tbl in enumerate(_L103_WHITE_CACHE["tables"]):
+                xj = float(x_625[j])
+                if tbl is None:
+                    if abs(xj) > 1e-12:
+                        z_rg[j] = math.copysign(min(3.8, max(1.8, 1.8 + 0.5 * math.log1p(abs(xj)))), xj)
                 else:
-                    z_rg[j] = float(np.interp(xj, uv, uz))
+                    uv, uz, sp_f = tbl
+                    if sp_f > 0.5 and abs(xj) < 1e-12:
+                        z_rg[j] = 0.0
+                    elif xj > float(uv[-1]):
+                        sc = max(float(uv[-1] - uv[max(0, len(uv) - 3)]), 1e-6)
+                        z_rg[j] = min(3.8, float(uz[-1]) + 0.35 * math.log1p((xj - float(uv[-1])) / sc))
+                    elif xj < float(uv[0]):
+                        sc = max(float(uv[min(len(uv) - 1, 2)] - uv[0]), 1e-6)
+                        z_rg[j] = max(-3.8, float(uz[0]) - 0.35 * math.log1p((float(uv[0]) - xj) / sc))
+                    else:
+                        z_rg[j] = float(np.interp(xj, uv, uz))
 
-        fk_96 = ((z_rg - _L103_WHITE_CACHE["mu_zca"]) @ _L103_WHITE_CACHE["W_white"]).astype(np.float32)
+            fk_96 = ((z_rg - _L103_WHITE_CACHE["mu_zca"]) @ _L103_WHITE_CACHE["W_white"]).astype(np.float32)
         stm = v_maps["safetrade"]
         l500_16 = np.array(
             [
@@ -2105,6 +2218,9 @@ def _eval_l98_stationary_16d_live(trader, b1: float, a1: float) -> Optional[np.n
                 "GATE_cvd_norm_20s", "GATE_ofi_norm_20s", "leadlag_our_minus_st_20s_ticks",
                 "OUR_cvd_norm_20s", "ST_imbalance_top10", "ST_liquidity_density_decay", "macro_btc_ret_60s_bps",
             ]
+            from _tools.fast_numba_streamer import compile_xgb_flat_forest
+            ff_xs = compile_xgb_flat_forest(o1_12 + ow_6)
+            ff_x94 = compile_xgb_flat_forest(list(o2_need.values()))
             _L98_STAT_CACHE.update({
                 "ready": "ok",
                 "win_name": w1_d.name,
@@ -2116,6 +2232,10 @@ def _eval_l98_stationary_16d_live(trader, b1: float, a1: float) -> Optional[np.n
                 "o1_12": o1_12,
                 "ow_6": ow_6,
                 "o2_need": o2_need,
+                "ff_xs": ff_xs,
+                "ff_xs_out": np.zeros(len(ff_xs[-1]), dtype=np.float32),
+                "ff_x94": ff_x94,
+                "ff_x94_out": np.zeros(len(ff_x94[-1]), dtype=np.float32),
                 "c_vals": np.array([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], dtype=np.float32),
             })
         if _L98_STAT_CACHE.get("ready") != "ok":
@@ -2131,8 +2251,12 @@ def _eval_l98_stationary_16d_live(trader, b1: float, a1: float) -> Optional[np.n
         a48 = []
         ext12 = []
         p80_v = None
-        for hi, bst in enumerate(_L98_STAT_CACHE["o1_12"]):
-            pc = bst.inplace_predict(xs)[0]
+        from _tools.fast_numba_streamer import eval_xgb_flat_forest_f32
+        ff_xs, xs_out = _L98_STAT_CACHE["ff_xs"], _L98_STAT_CACHE["ff_xs_out"]
+        eval_xgb_flat_forest_f32(xs[0], *ff_xs, xs_out)
+        so0, sno = ff_xs[7], ff_xs[8]
+        for hi in range(12):
+            pc = xs_out[int(so0[hi]) : int(so0[hi]) + int(sno[hi])]
             ez_h = float(np.dot(pc, c_vals))
             ez12[hi] = ez_h
             if hi < 8:
@@ -2145,7 +2269,7 @@ def _eval_l98_stationary_16d_live(trader, b1: float, a1: float) -> Optional[np.n
             else:
                 ext12.extend([ez_h, float(pc[0] + pc[1]), float(pc[5] + pc[6])])
 
-        w6 = np.array([float(mw.inplace_predict(xs)[0]) for mw in _L98_STAT_CACHE["ow_6"]], dtype=np.float32)
+        w6 = np.array([float(xs_out[int(so0[12 + j])]) for j in range(6)], dtype=np.float32)
 
         bq10 = getattr(trader, "last_clean_bq_10", np.full(10, 10.0, dtype=np.float32))
         aq10 = getattr(trader, "last_clean_aq_10", np.full(10, 10.0, dtype=np.float32))
@@ -2187,14 +2311,9 @@ def _eval_l98_stationary_16d_live(trader, b1: float, a1: float) -> Optional[np.n
         x94[0, 78:84] = w6
         x94[0, 84:94] = ex10
 
-        o2m = _L98_STAT_CACHE["o2_need"]
-        p_adv = float(o2m["adverse_selection_5s"].inplace_predict(x94)[0])
-        p_swp = float(o2m["ask_sweep_5s"].inplace_predict(x94)[0])
-        p_c300 = float(o2m["guard_crash_300s"].inplace_predict(x94)[0])
-        p_f30 = float(o2m["exec_fill_30s"].inplace_predict(x94)[0])
-        p_b180 = float(o2m["guard_bleed_180s"].inplace_predict(x94)[0])
-        p_c600 = float(o2m["guard_crash_600s"].inplace_predict(x94)[0])
-        p_car = float(o2m["carousel_success_240s"].inplace_predict(x94)[0])
+        ff_x94, x94_out = _L98_STAT_CACHE["ff_x94"], _L98_STAT_CACHE["ff_x94_out"]
+        eval_xgb_flat_forest_f32(x94[0], *ff_x94, x94_out)
+        p_adv, p_swp, p_c300, p_f30, p_b180, p_c600, p_car = [float(x94_out[i]) for i in range(7)]
 
         out16 = np.zeros(16, dtype=np.float32)
         out16[0] = float(np.clip(0.5 * (ez12[5] + ez12[6]), -3.0, 3.0))

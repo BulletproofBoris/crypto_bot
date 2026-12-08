@@ -42,6 +42,7 @@ CODE_FILES = (
     "_tools/canary_scalp_probe.py",
     "_tools/fused_order3_clean_tick.py",
     "_tools/microstructure_features.py",
+    "_tools/fast_numba_streamer.py",
     "_tools/live_feature_updater.py",
     "_tools/collect_safetrade_realtime.py",
     "_tools/collect_bigone_realtime.py",
