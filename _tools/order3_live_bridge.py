@@ -1424,8 +1424,8 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float, skip_fk96: bo
             z[65] = 0.25
         now_m = time.time()
         mh = _LIVE_WF_CACHE.get("mid_hist_3600s")
-        if mh is None:
-            mh = deque()
+        if mh is None or not isinstance(mh, deque):
+            mh = deque(mh or ())
             _LIVE_WF_CACHE["mid_hist_3600s"] = mh
         if not mh:
             bh_warm = list(getattr(trader, "bid_hist_1h", []))[-3600:]

@@ -1213,6 +1213,77 @@ class LiveTriadRLTrader:
         except Exception:
             return None
 
+    def _start_private_ws_listener(self):
+        if self.mode != "live" or self.client is None or getattr(self.client, "use_vps_bridge", True):
+            return
+        if getattr(self, "_pws_started", False):
+            return
+        import threading
+        self._pws_started = True
+        self._ws_last_ok_mono = 0.0
+        self._ws_event_seq = 0
+        threading.Thread(target=self._async_private_ws_worker, daemon=True).start()
+
+    def _async_private_ws_worker(self):
+        from curl_cffi import Curl, CurlOpt, CurlHttpVersion, CurlWsFlag
+        sub_b = json.dumps({"event": "subscribe", "streams": ["order", "trade", "balance"]}).encode("utf-8")
+        backoff = 2.0
+        while not getattr(self, "_bg_sync_stop", False):
+            curl = None
+            try:
+                with self.client._req_lock:
+                    hdr_d = self.client._auth_headers()
+                hdrs = [f"{k}: {v}".encode("utf-8") for k, v in hdr_d.items() if k.lower() != "content-type"]
+                curl = Curl()
+                curl.impersonate("chrome120")
+                curl.setopt(CurlOpt.URL, b"wss://safe.trade/api/v2/websocket/private")
+                curl.setopt(CurlOpt.IPRESOLVE, 1)
+                curl.setopt(CurlOpt.HTTP_VERSION, CurlHttpVersion.V1_1)
+                curl.setopt(CurlOpt.CONNECT_ONLY, 2)
+                curl.setopt(CurlOpt.HTTPHEADER, hdrs)
+                curl.perform()
+                curl.ws_send(sub_b, CurlWsFlag.TEXT)
+                self._ws_last_ok_mono = time.monotonic()
+                last_ping = self._ws_last_ok_mono
+                backoff = 2.0
+                print("🔌 [PRIVATE WS] Подключён wss://safe.trade/api/v2/websocket/private (order/trade/balance)", flush=True)
+                while not getattr(self, "_bg_sync_stop", False):
+                    try:
+                        raw, _ = curl.ws_recv()
+                        now_m = time.monotonic()
+                        self._ws_last_ok_mono = now_m
+                        if raw:
+                            try:
+                                msg = json.loads(raw.decode("utf-8", errors="ignore"))
+                                if isinstance(msg, dict) and any(k in msg for k in ("order", "trade", "balance")):
+                                    self._ws_event_seq = int(getattr(self, "_ws_event_seq", 0)) + 1
+                                    self.request_bg_sync(need_orders=True, need_bal=("trade" in msg or "balance" in msg))
+                            except Exception:
+                                pass
+                    except Exception as e_r:
+                        if getattr(e_r, "code", 0) == 81 or "(81)" in str(e_r):
+                            now_m = time.monotonic()
+                            sil = now_m - self._ws_last_ok_mono
+                            if sil >= 45.0:
+                                raise RuntimeError(f"WS silence {sil:.1f}s")
+                            if (now_m - last_ping) >= 20.0:
+                                curl.ws_send(sub_b, CurlWsFlag.TEXT)
+                                last_ping = now_m
+                            time.sleep(0.04)
+                        else:
+                            raise
+            except Exception as e_ws:
+                self._ws_last_ok_mono = 0.0
+                print(f"  ⚠️ [PRIVATE WS] Отключён ({str(e_ws)[:80]}), повтор через {backoff:.0f}с", flush=True)
+                time.sleep(backoff)
+                backoff = min(15.0, backoff * 1.5)
+            finally:
+                if curl is not None:
+                    try:
+                        curl.close()
+                    except Exception:
+                        pass
+
     def sync_live_orders(self, b1: float, count_hold: bool = False):
         if self.mode != "live":
             return
@@ -1980,8 +2051,8 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
                         fh_w.append((float(s_w), bv_w, sv_w))
                 es_w["bo_m30"] = cur_m
                 trader._o3_ema_state = es_w
-                _o3_cache["mid_hist_3600s"] = mh_w
-                _o3_cache["flow_hist_1800s"] = fh_w
+                _o3_cache["mid_hist_3600s"] = deque(mh_w)
+                _o3_cache["flow_hist_1800s"] = deque(fh_w)
                 _o3_cache["last_fh1800_ts"] = float(end_s)
                 print(f"✅ [ORDER-3 WARMUP] Прогреты 60m mid ({len(mh_w)} сек) и 30m лента ({len(fh_w)} сек с объёмом, "
                       f"buy={sum(x[1] for x in fh_w):.0f} / sell={sum(x[2] for x in fh_w):.0f} PRL) + EMA m5..m3600", flush=True)
@@ -2027,6 +2098,7 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
 
     poller_th = threading.Thread(target=_async_depth_poller, daemon=True)
     poller_th.start()
+    trader._start_private_ws_listener()
 
     for step_idx in range(1, steps + 1):
         t0 = time.perf_counter()
@@ -2077,7 +2149,13 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
             q_drop = ((prev_bq1_pre - cur_bq1_pre) >= 1.0) or ((prev_aq1_pre - cur_aq1_pre) >= 1.0)
             has_flow = (float(last_row.get("ST_buy_vol", 0.0) or 0.0) > 0.0) or (float(last_row.get("ST_sell_vol", 0.0) or 0.0) > 0.0)
             since_sync = time.time() - float(getattr(trader, "_last_pre_inf_sync_ts", 0.0))
-            if ((touched_b or touched_a or q_drop or has_flow) and since_sync >= 0.95) or since_sync >= 10.0:
+            ws_live = (time.monotonic() - float(getattr(trader, "_ws_last_ok_mono", 0.0))) < 35.0
+            need_rest_trig = (
+                ((touched_b or touched_a) and since_sync >= 2.5) or since_sync >= 25.0
+                if ws_live else
+                (((touched_b or touched_a or q_drop or has_flow) and since_sync >= 0.95) or since_sync >= 10.0)
+            )
+            if need_rest_trig:
                 trader._last_pre_inf_sync_ts = time.time()
                 trader.request_bg_sync(need_orders=True)
             trader.apply_bg_sync(b1)
@@ -2180,7 +2258,9 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
             near_a = any(s.get("id") is not None and abs(float(s.get("px", 0.0)) - a1) <= a1 * 0.002 for s in trader.ask_slots)
             near_touch = near_b or near_a
         since_bg_sync = time.time() - float(getattr(trader, "_last_pre_inf_sync_ts", 0.0))
-        if (near_touch and since_bg_sync >= 2.0 and step_idx % 3 == 0) or (has_open_orders and since_bg_sync >= 10.0):
+        ws_live_bg = (time.monotonic() - float(getattr(trader, "_ws_last_ok_mono", 0.0))) < 35.0
+        hb_sec_bg = 25.0 if ws_live_bg else 10.0
+        if ((not ws_live_bg) and near_touch and since_bg_sync >= 2.0 and step_idx % 3 == 0) or (has_open_orders and since_bg_sync >= hb_sec_bg):
             trader._last_pre_inf_sync_ts = time.time()
             trader.request_bg_sync(need_orders=True)
         if step_idx % 25 == 0:
@@ -2201,11 +2281,16 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
             last_gt_ns = gate_depth_f.stat().st_mtime_ns if gate_depth_f.exists() else 0
             last_ob_ns = ourbit_depth_f.stat().st_mtime_ns if ourbit_depth_f.exists() else 0
             last_rest_ts = float(shared_depth["ts"])
+            last_ws_ev = int(getattr(trader, "_ws_event_seq", 0))
             while True:
                 rem_sec = 1.0 - (time.perf_counter() - t0)
                 if rem_sec <= 0.015:
                     break
                 time.sleep(min(0.025, rem_sec - 0.005))
+                cur_ws_ev = int(getattr(trader, "_ws_event_seq", 0))
+                if cur_ws_ev != last_ws_ev:
+                    last_ws_ev = cur_ws_ev
+                    trader.apply_bg_sync(b1)
                 if has_open_orders or trader.pos_qty >= 2.005:
                     cur_ns = local_depth.stat().st_mtime_ns if local_depth.exists() else 0
                     cur_st_shm_ns = shm_st_f.stat().st_mtime_ns if shm_st_f.exists() else 0
