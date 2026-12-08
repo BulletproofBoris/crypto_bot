@@ -32,8 +32,10 @@ from _tools.order4_optimal_control_engine import (
     compute_order8_trinity_step,
     compute_order9_sovereign_step,
     compute_order10_apex_step,
+    compute_order12_step,
     compute_vault6_step,
     should_cancel_bid_order10,
+    should_cancel_bid_order12,
 )
 
 K_EV = 32
@@ -188,6 +190,8 @@ class Order4LiveEngine:
         self.en_slow_bleed = int(getattr(self.params, "en_slow_bleed", 0))
         self.en_queue_ev = int(getattr(self.params, "en_queue_ev", 0))
         self.apex_cfg17 = np.asarray(self.params.apex_cfg17, dtype=np.float64)
+        self.o11_cfg12 = np.asarray(raw_cfg.get("o11_cfg12", [0.0]*12), dtype=np.float64)
+        self.o12_cfg10 = np.asarray(raw_cfg.get("o12_cfg10", [0.0]*10), dtype=np.float64)
         self.n_slots = 8 if (self.enable_order10 and self.en_subtranche_v0 >= 1) else N_VAULTS
         if self.enable_order10 and self.en_subtranche_v0 >= 1:
             self.shares8 = _build_shares8_np(self.shares, self.en_subtranche_v0, float(self.apex_cfg17[0]), float(self.apex_cfg17[1]))
@@ -668,14 +672,15 @@ class Order4LiveEngine:
                     ve8[0], ve8[3:8] = v_entry_t[0], v_entry_t[1:6]
                     if obq_live is not None:
                         oq8[0], oq8[3:8] = obq_live[0], obq_live[1:6]
-                res10 = compute_order10_apex_step(
-                    int(t_sec), float(b1), float(a1), float(self.ema_5m),
+                res10 = compute_order12_step(
+                    int(t_sec), float(b1), float(a1), float(bq1), float(self.ema_5m),
                     np.asarray(pred_row, dtype=np.float64), np.asarray(l500_row, dtype=np.float64),
                     float(cross_sig), float(imb_top5), rng1h, rng6h, cr2h, cr6h, ret2h, pmp30m,
                     vc8, vp8, va8, ve8, oq8, int(self.c2_until), float(profit_bank), float(maker_fee), float(tick_size),
                     self.drops, self.base_tp_mins, self.veto_crash, _O4_PV,
                     self.o6_cfg26, self.o7_cfg26, self.bull_cfg10,
                     self.en_smart_ask, self.en_subtranche_v0, self.en_slow_bleed, self.apex_cfg17,
+                    getattr(self, "o11_cfg12", np.zeros(12)), getattr(self, "o12_cfg10", np.zeros(10)),
                 )
                 self.last_regime_id = int(res10[5])
                 self.last_macro_calm = 1 if self.last_regime_id == 1 else 0
@@ -1089,12 +1094,13 @@ def execute_live_6vault_order4(trader, b1: float, a1: float) -> None:
                 qa0_v = max(float(sl_b.get("qa0", 10.0)), 10.0)
                 qp = 1.0 - (float(sl_b.get("qa", qa0_v)) / qa0_v)
                 m_age = float(ac_cfg[8]) if (v == 0 or (nv == 8 and v in (1, 2))) else float(ac_cfg[9])
-                must_evac, drift_b = should_cancel_bid_order10(
-                    float(b1), float(t_sz), cur_bp, float(tb_px[v]), float(tb_q[v]), int(h_veto[v]),
+                must_evac, drift_b = should_cancel_bid_order12(
+                    float(b1), float(bq1), float(t_sz), cur_bp, float(tb_px[v]), float(tb_q[v]), int(h_veto[v]),
                     age_b, m_age, float(eng.hyst_bids[v]), float(ac_cfg[14]), float(ac_cfg[7]),
                     float(ac_cfg[5]), float(ac_cfg[6]), qp, float(getattr(eng, "last_p_qsurv", 0.0)),
                     v, v0_locked, int(eng.last_regime_id),
                     int(eng.en_slow_bleed), float(eng.apex_cfg17[13]), int(eng.en_queue_ev), float(eng.apex_cfg17[15]), float(eng.apex_cfg17[16]),
+                    getattr(eng, "o12_cfg10", np.zeros(10)),
                 )
                 if cur_bp >= a1 - 0.1 * t_sz:
                     must_evac = True

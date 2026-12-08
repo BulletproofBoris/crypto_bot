@@ -14,9 +14,9 @@ import numpy as np
 from numba import njit
 
 from _tools.order4_optimal_control_engine import (
-    compute_order11_step,
+    compute_order12_step,
     should_cancel_ask_order11,
-    should_cancel_bid_order10,
+    should_cancel_bid_order12,
 )
 from _tools.sim_order9_sovereign import _interp_q_ahead, _kpd_score
 from _tools.sim_order10_apex import build_hb8, build_shares8
@@ -30,6 +30,13 @@ DEFAULT_O11_CFG12 = np.array([
     0.0, 0.85, 0.35,
 ], dtype=np.float64)
 
+# [0]en_iceberg_v0, [1]clip_usd, [2]clip_frac, [3]en_dust_shield, [4]dust_min_wall,
+# [5]en_penny_chase_lock, [6]dust_chase_max, [7]chase_max_ticks, [8]en_2t_stepin, [9]heavy_q_th
+DEFAULT_O12_CFG10 = np.array([
+    0.0, 85.0, 0.25, 0.0, 18.0,
+    0.0, 20.0, 3.0, 0.0, 220.0,
+], dtype=np.float64)
+
 
 @njit(nogil=True)
 def sim_order11_apex(
@@ -39,8 +46,9 @@ def sim_order11_apex(
     base_sh6, base_dr6, base_tp6, base_vc6, base_hb6, base_pv,
     o6_cfg26, o7_cfg26, bull_cfg,
     en_smart_ask, en_subtranche_v0, en_slow_bleed, en_queue_ev, apex_cfg17, o11_cfg12,
-    maker_fee=0.0010, tick_size=0.0001,
+    maker_fee=0.0010, tick_size=0.0001, o12_cfg10=DEFAULT_O12_CFG10,
 ):
+    o12c = o12_cfg10
     n = len(b1_a)
     sh8 = build_shares8(base_sh6, en_subtranche_v0, float(apex_cfg17[0]), float(apex_cfg17[1]))
     hb8 = build_hb8(base_hb6)
@@ -102,13 +110,13 @@ def sim_order11_apex(
                             if oaq[v] < 2.0 or vp[v] < 2.0: oaq[v], oap[v] = 0.0, 0.0
 
         cs = 0.70 * float(obs_a[t, 103]) + 0.30 * float(obs_a[t, 12]); imb = float(obs_a[t, 3]); p38 = pr38[t]
-        tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac = compute_order11_step(
-            t, b1, a1, ema, p38, l5_a[t], cs, imb,
+        tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac = compute_order12_step(
+            t, b1, a1, bq1, ema, p38, l5_a[t], cs, imb,
             float(rng1h_a[t]), float(rng6h_a[t]), float(cr2h_a[t]), float(cr6h_a[t]),
             float(ret2h_a[t]), float(pmp30m_a[t]),
             vc, vp, va, vet, obq, c2_until, pb, maker_fee, tick_size,
             base_dr6, base_tp6, base_vc6, base_pv, o6_cfg26, o7_cfg26, bull_cfg,
-            en_smart_ask, en_subtranche_v0, en_slow_bleed, apex_cfg17, o11_cfg12,
+            en_smart_ask, en_subtranche_v0, en_slow_bleed, apex_cfg17, o11_cfg12, o12c,
         )
         p_qsv = float(p38[28])
         if en_reg_qev == 1:
@@ -126,11 +134,11 @@ def sim_order11_apex(
                 qp = 1.0 - obqa[v] / max(10.0, obqa0[v])
                 ma = float(ac[8]) if v in (0, 1, 2) else float(ac[9])
                 is_v0_locked = (v == 0 and (not c2_keep) and (vp[0] * b1 >= 12.0)) or (v in (1, 2) and (vp[v] * b1 >= 12.0))
-                urg, dr = should_cancel_bid_order10(
-                    b1, tick_size, obp[v], tb_p[v], tb_q[v], int(hv[v]), float(t - obts[v]), ma,
+                urg, dr = should_cancel_bid_order12(
+                    b1, bq1, tick_size, obp[v], tb_p[v], tb_q[v], int(hv[v]), float(t - obts[v]), ma,
                     hb8[v], float(ac[14]), float(ac[7]), float(ac[5]), float(ac[6]),
                     qp, p_qsv, v, is_v0_locked, regime_id,
-                    en_slow_bleed, float(apex_cfg17[13]), en_queue_ev, qev_a_eff, qev_esc_eff,
+                    en_slow_bleed, float(apex_cfg17[13]), en_queue_ev, qev_a_eff, qev_esc_eff, o12c,
                 )
                 if obp[v] >= a1 - 0.1 * tick_size:
                     urg = True
@@ -143,6 +151,8 @@ def sim_order11_apex(
                     b1, a1, tick_size, oap[v], ta_p[v], ta_q[v], vp[v], float(t - oats[v]),
                     qp_ask, en_smart_ask, en_ask_qev, ask_qev_mult,
                 )
+                if (int(o12c[0] + 0.5) == 2) and ((vp[v] - oaq[v]) >= 4.0) and ((t - oats[v]) >= 35):
+                    dr_a = True
                 if urg_a or dr_a:
                     oaq[v], oap[v] = 0.0, 0.0; cn += 1
             if obq[v] <= 1e-6 and tb_q[v] >= 2.0:

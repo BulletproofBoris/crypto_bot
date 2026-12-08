@@ -1011,6 +1011,105 @@ def compute_order11_step(
 
 
 @njit(nogil=True)
+def should_cancel_bid_order12(
+    b1: float,
+    bq1: float,
+    tick_size: float,
+    cur_bp: float,
+    tb_p_v: float,
+    tb_q_v: float,
+    hv_v: int,
+    age_b: float,
+    m_age: float,
+    base_hb_v: float,
+    ac_hyst_mult: float,
+    ac_lock_mult: float,
+    qprog_th: float,
+    qsurv_th: float,
+    qp: float,
+    p_qsv: float,
+    v_slot: int,
+    is_v0_locked_pos: bool,
+    regime_id: int,
+    en_slow_bleed: int,
+    bleed_hyst_mult: float,
+    en_queue_ev: int,
+    qev_alpha: float,
+    qev_escape_mult: float,
+    o12_cfg10: np.ndarray,
+) -> tuple[bool, bool]:
+    """Order-12 Anti-Pennying отмена бида (при нулевых o12_cfg10 == should_cancel_bid_order10)."""
+    en_iceberg = int(o12_cfg10[0] + 0.5) if len(o12_cfg10) > 0 else 0
+    locked_eff = is_v0_locked_pos and not (en_iceberg == 2 and v_slot == 0 and tb_q_v >= 2.0 and hv_v == 0)
+    urg, dr = should_cancel_bid_order10(
+        b1, tick_size, cur_bp, tb_p_v, tb_q_v, hv_v, age_b, m_age, base_hb_v,
+        ac_hyst_mult, ac_lock_mult, qprog_th, qsurv_th, qp, p_qsv, v_slot,
+        locked_eff, regime_id, en_slow_bleed, bleed_hyst_mult, en_queue_ev,
+        qev_alpha, qev_escape_mult,
+    )
+    if dr and v_slot == 0 and len(o12_cfg10) >= 8 and float(o12_cfg10[5]) > 0.5:
+        dust_max = float(o12_cfg10[6])
+        chase_max = float(o12_cfg10[7]) * tick_size
+        if tb_p_v > cur_bp and bq1 <= dust_max and (b1 - cur_bp) <= chase_max + 0.1 * tick_size:
+            dr = False
+    return urg, dr
+
+
+@njit(nogil=True)
+def compute_order12_step(
+    t_sec: int, b1: float, a1: float, bq1: float, ema_5m: float,
+    pred_row: np.ndarray, l5_row: np.ndarray, cs: float, imb: float,
+    rng1h: float, rng6h: float, cr2h: float, cr6h: float, ret2h: float, pmp30m: float,
+    v_cash8: np.ndarray, v_pos8: np.ndarray, v_avg8: np.ndarray, v_entry8: np.ndarray,
+    obq8: np.ndarray, c2_until: int, profit_bank: float, maker_fee: float, tick_size: float,
+    base_dr6: np.ndarray, base_tp6: np.ndarray, base_vc6: np.ndarray, base_pv: np.ndarray,
+    o6_cfg26: np.ndarray, o7_cfg26: np.ndarray, bull_cfg: np.ndarray,
+    en_smart_ask: int, en_subtranche_v0: int, en_slow_bleed: int,
+    apex_cfg: np.ndarray, o11_cfg12: np.ndarray, o12_cfg10: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
+    """Order-12 Anti-Pennying & Iceberg-lite V0 (при нулевых o12_cfg10 == compute_order11_step)."""
+    tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac = compute_order11_step(
+        t_sec, b1, a1, ema_5m, pred_row, l5_row, cs, imb,
+        rng1h, rng6h, cr2h, cr6h, ret2h, pmp30m,
+        v_cash8, v_pos8, v_avg8, v_entry8, obq8, c2_until, profit_bank, maker_fee, tick_size,
+        base_dr6, base_tp6, base_vc6, base_pv, o6_cfg26, o7_cfg26, bull_cfg,
+        en_smart_ask, en_subtranche_v0, en_slow_bleed, apex_cfg, o11_cfg12,
+    )
+    if b1 <= 1e-4 or a1 <= 1e-4 or len(o12_cfg10) < 10:
+        return tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac
+
+    en_iceberg = int(o12_cfg10[0] + 0.5)
+    en_dust = int(o12_cfg10[3] + 0.5)
+    en_2t = int(o12_cfg10[8] + 0.5)
+    if en_iceberg == 0 and en_dust == 0 and en_2t == 0:
+        return tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac
+
+    if en_iceberg == 2 and tb_q[0] < 2.0 and v_pos8[0] * b1 >= 12.0 and v_cash8[0] * 0.99 >= 12.5:
+        cr_p = float(pred_row[23]) if len(pred_row) > 23 else 0.0
+        p_knf = float(pred_row[29]) if len(pred_row) > 29 else 0.0
+        p_adv = float(pred_row[30]) if len(pred_row) > 30 else 0.0
+        if cr_p < 0.035 and p_knf < 0.35 and p_adv < 0.45 and cs >= -0.005:
+            si = tick_size if (a1 - b1) >= 2.3 * tick_size else 0.0
+            c_rep = max(tick_size, math.floor(min(a1 - tick_size, v_avg8[0] + tick_size, b1 + si) / tick_size + 1e-9) * tick_size)
+            q_rep = math.floor((v_cash8[0] * 0.99 / (c_rep * 1.0025)) * 10000.0) / 10000.0
+            if q_rep >= 2.0 and q_rep * c_rep >= 12.0:
+                hv[0], tb_p[0], tb_q[0] = 0, c_rep, q_rep
+
+    if tb_q[0] >= 2.0 and tb_p[0] > tick_size:
+        if en_2t == 1 and (a1 - b1) >= 1.9 * tick_size and (a1 - b1) < 2.3 * tick_size and bq1 >= float(o12_cfg10[9]):
+            tb_p[0] = max(tick_size, math.floor((b1 + tick_size) / tick_size + 1e-9) * tick_size)
+        if (en_dust == 1 or (en_dust == 2 and regime_id != 2)) and tb_p[0] > b1 + 0.5 * tick_size and bq1 < float(o12_cfg10[4]) and float(l5_row[0]) < 3.0 * float(o12_cfg10[4]):
+            tb_p[0] = b1
+        if en_iceberg >= 1:
+            clip_u = float(o12_cfg10[1]) if float(o12_cfg10[1]) > 1.0 else (v_cash8[0] * max(0.05, min(1.0, float(o12_cfg10[2]))))
+            q_cap = math.floor((min(v_cash8[0] * 0.99, clip_u) / (tb_p[0] * (1.0 + maker_fee))) * 10000.0) / 10000.0
+            if q_cap >= 2.0 and q_cap * tb_p[0] >= 12.0 and q_cap < tb_q[0]:
+                tb_q[0] = q_cap
+
+    return tb_p, tb_q, hv, ta_p, ta_q, regime_id, ac
+
+
+@njit(nogil=True)
 def simulate_order4_fifo(
     b1_arr: np.ndarray,
     a1_arr: np.ndarray,
