@@ -879,13 +879,13 @@ class LiveTriadRLTrader:
         except Exception as e:
             print(f"❌ Ошибка атомарной записи кошелька {self.wallet_file.name}: {e}")
 
-    def _sync_24slot_orders(self, b1: float, count_hold: bool = False, pre_fetched_orders: dict = None):
+    def _sync_24slot_orders(self, b1: float, count_hold: bool = False, pre_fetched_orders: dict = None, allow_network: bool = True):
         if count_hold and self.pos_qty > 1e-4:
             self.hold_sec += 1
             if b1 > 0:
                 self.peak_bid = max(self.peak_bid, self.avg_entry, b1)
 
-        if pre_fetched_orders is None and time.monotonic() < float(getattr(self, "_api_cooldown_until", 0.0)):
+        if pre_fetched_orders is None and (not allow_network or time.monotonic() < float(getattr(self, "_api_cooldown_until", 0.0))):
             return
 
         active_oids = [
@@ -899,7 +899,7 @@ class LiveTriadRLTrader:
         oid_map = dict(pre_fetched_orders) if pre_fetched_orders else {}
         failed_oids: set = set()
         missing_for_open = [oid for oid in active_oids if oid not in oid_map]
-        if len(missing_for_open) >= 1:
+        if allow_network and len(missing_for_open) >= 1:
             try:
                 open_list = self.client.get_open_orders(self.market)
                 self._api_err_streak = 0
@@ -918,7 +918,7 @@ class LiveTriadRLTrader:
                     return
 
         still_missing = [oid for oid in active_oids if oid not in oid_map]
-        if len(still_missing) > 1:
+        if allow_network and len(still_missing) > 1:
             def _fetch_one(m_oid):
                 try:
                     return (m_oid, self.client.get_order(m_oid))
@@ -941,7 +941,7 @@ class LiveTriadRLTrader:
             try:
                 o = oid_map.get(oid)
                 if o is None:
-                    if oid in failed_oids:
+                    if not allow_network or oid in failed_oids:
                         continue
                     o = self.client.get_order(oid)
                 filled = float(o.get("filled_amount", 0.0))
@@ -1040,7 +1040,7 @@ class LiveTriadRLTrader:
             try:
                 o = oid_map.get(oid)
                 if o is None:
-                    if oid in failed_oids:
+                    if not allow_network or oid in failed_oids:
                         continue
                     o = self.client.get_order(oid)
                 filled = float(o.get("filled_amount", 0.0))
@@ -1127,7 +1127,10 @@ class LiveTriadRLTrader:
 
         self._refresh_legacy_slot_mirrors()
         if had_any_fill:
-            self.sync_account_balances(b1, from_trade_fill=True)
+            if allow_network:
+                self.sync_account_balances(b1, from_trade_fill=True)
+            else:
+                self.request_bg_sync(need_bal=True)
         if had_any_change or had_any_fill:
             self._save_wallet()
 
@@ -1136,17 +1139,91 @@ class LiveTriadRLTrader:
     def is_24slot_active(self) -> bool:
         return bool(getattr(self, "order3_mode", False))
 
+    def request_bg_sync(self, need_orders: bool = False, need_bal: bool = False):
+        if self.mode != "live" or self.client is None:
+            return
+        if not hasattr(self, "_bg_sync_lock"):
+            import threading
+            self._bg_sync_lock = threading.Lock()
+            self._sync_req_evt = threading.Event()
+            self._bg_want_orders, self._bg_want_bal = False, False
+            self._bg_orders_snap, self._bg_bals_snap = None, None
+        with self._bg_sync_lock:
+            self._bg_want_orders = self._bg_want_orders or bool(need_orders)
+            self._bg_want_bal = self._bg_want_bal or bool(need_bal)
+            if not hasattr(self, "_bg_worker_started"):
+                self._bg_sync_stop = False
+                self._bg_worker_started = True
+                import threading
+                threading.Thread(target=self._async_order_balance_worker, daemon=True).start()
+        self._sync_req_evt.set()
+
+    def apply_bg_sync(self, b1: float):
+        if self.mode != "live" or not hasattr(self, "_bg_sync_lock"):
+            return
+        with self._bg_sync_lock:
+            o_snap, self._bg_orders_snap = self._bg_orders_snap, None
+            b_snap, self._bg_bals_snap = self._bg_bals_snap, None
+        if o_snap is not None and self.is_24slot_active:
+            self._sync_24slot_orders(b1, count_hold=False, pre_fetched_orders=o_snap, allow_network=False)
+        if b_snap is not None:
+            self.sync_account_balances(b1, pre_fetched_balances=b_snap)
+
+    def _async_order_balance_worker(self):
+        while not getattr(self, "_bg_sync_stop", False):
+            self._sync_req_evt.wait(timeout=1.0)
+            self._sync_req_evt.clear()
+            with self._bg_sync_lock:
+                want_o, self._bg_want_orders = self._bg_want_orders, False
+                want_b, self._bg_want_bal = self._bg_want_bal, False
+            if (not want_o and not want_b) or time.monotonic() < float(getattr(self, "_api_cooldown_until", 0.0)):
+                continue
+            if want_o and self.is_24slot_active:
+                active_oids = [s["id"] for s in (self.bid_slots + self.ask_slots) if s.get("id") is not None]
+                if active_oids:
+                    try:
+                        oid_map = {o["id"]: o for o in self.client.get_open_orders(self.market) if o.get("id") is not None}
+                        self._api_err_streak = 0
+                        still_miss = [oid for oid in active_oids if oid not in oid_map]
+                        if still_miss:
+                            for m_oid, m_ord in self._io_pool.map(lambda m: (m, self._safe_get_order(m)), still_miss):
+                                if m_ord is not None:
+                                    oid_map[m_oid] = m_ord
+                        with self._bg_sync_lock:
+                            self._bg_orders_snap = oid_map
+                    except Exception as e_bg:
+                        msg_o = str(e_bg)
+                        if any(k in msg_o for k in ("500", "502", "503", "504", "52", "599", "timed out", "timeout", "curl", "connect")):
+                            st_cnt = int(getattr(self, "_api_err_streak", 0)) + 1
+                            self._api_err_streak = st_cnt
+                            cd_s = min(6.0, 1.5 * (1.5 ** max(0, st_cnt - 1)))
+                            self._api_cooldown_until = time.monotonic() + cd_s
+                            print(f"  ⏳ [API CIRCUIT-BREAKER] SafeTrade сбой, пауза фонового синка {cd_s:.1f}s ({msg_o[:75]})", flush=True)
+            if want_b:
+                try:
+                    bals = self.client.get_spot_balances()
+                    with self._bg_sync_lock:
+                        self._bg_bals_snap = bals
+                except Exception:
+                    pass
+
+    def _safe_get_order(self, oid):
+        try:
+            return self.client.get_order(oid)
+        except Exception:
+            return None
+
     def sync_live_orders(self, b1: float, count_hold: bool = False):
         if self.mode != "live":
             return
         if self.is_24slot_active:
             self._sync_24slot_orders(b1, count_hold=count_hold)
 
-    def sync_account_balances(self, b1: float = 0.0, init_mode: bool = False, from_trade_fill: bool = False):
+    def sync_account_balances(self, b1: float = 0.0, init_mode: bool = False, from_trade_fill: bool = False, pre_fetched_balances: list = None):
         if self.mode != "live" or self.client is None:
             return
         try:
-            raw_bals = self.client.get_spot_balances()
+            raw_bals = pre_fetched_balances if pre_fetched_balances is not None else self.client.get_spot_balances()
             b_map = {b["currency"]: (float(b.get("balance", 0.0)), float(b.get("locked", 0.0))) for b in raw_bals}
             u_free, u_lock = b_map.get("usdt", (0.0, 0.0))
             c_free, c_lock = b_map.get(self.base_currency, (0.0, 0.0))
@@ -1744,7 +1821,8 @@ class LiveTriadRLTrader:
                     need_sync = False
                 if need_sync and (time.time() - float(getattr(self, "_last_subsec_sync_ts", 0.0))) >= 1.5:
                     self._last_subsec_sync_ts = time.time()
-                    self._sync_24slot_orders(b1, count_hold=False)
+                    self.apply_bg_sync(b1)
+                    self.request_bg_sync(need_orders=True)
                 # Субсекундный перехват раскрытия широкого спреда в V0 (~250 мс, 100% паритет с фильтрами T2+Q1 ядра!):
                 if getattr(self, "order4_mode", False) and act_eng is not None and getattr(act_eng, "_vaults_initialized", False):
                     mid_ss = 0.5 * (b1 + a1)
@@ -1933,7 +2011,10 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
         while not shared_depth["stop"]:
             try:
                 now_t = time.time()
-                need_poll = not (local_depth.exists() and (now_t - local_depth.stat().st_mtime) < 1.2)
+                from _tools.shm_bbo_bus import _SHM_ROOT
+                shm_st_bin = _SHM_ROOT / "safetrade_l2.bin"
+                shm_fresh = shm_st_bin.exists() and (now_t - shm_st_bin.stat().st_mtime) < 1.5
+                need_poll = not shm_fresh and not (local_depth.exists() and (now_t - local_depth.stat().st_mtime) < 1.2)
                 if need_poll:
                     d_res = trader.client.get_depth(trader.market, limit=100)
                     last_keepalive = now_t
@@ -1998,7 +2079,8 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
             since_sync = time.time() - float(getattr(trader, "_last_pre_inf_sync_ts", 0.0))
             if ((touched_b or touched_a or q_drop or has_flow) and since_sync >= 0.95) or since_sync >= 10.0:
                 trader._last_pre_inf_sync_ts = time.time()
-                trader.sync_live_orders(b1, count_hold=False)
+                trader.request_bg_sync(need_orders=True)
+            trader.apply_bg_sync(b1)
 
 
         obs, mask = trader.compute_obs_and_mask(None, last_row)
@@ -2100,9 +2182,10 @@ def run_live_or_shadow_loop(coin: str = "prl", mode: str = "shadow", steps: int 
         since_bg_sync = time.time() - float(getattr(trader, "_last_pre_inf_sync_ts", 0.0))
         if (near_touch and since_bg_sync >= 2.0 and step_idx % 3 == 0) or (has_open_orders and since_bg_sync >= 10.0):
             trader._last_pre_inf_sync_ts = time.time()
-            trader.sync_live_orders(b1, count_hold=False)
+            trader.request_bg_sync(need_orders=True)
         if step_idx % 25 == 0:
-            trader.sync_account_balances(b1)
+            trader.request_bg_sync(need_bal=True)
+        trader.apply_bg_sync(b1)
         if step_idx % 30 == 0:
             trader.maybe_hot_reload_champion()
 

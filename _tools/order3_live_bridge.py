@@ -1508,12 +1508,25 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float, skip_fk96: bo
                 q_2row[1, 87] = min(10.0, 250.0 / l1_u) / 3.0
                 q_2row[1, 88] = min(5.0, 250.0 / t5_u)
                 q_2row[1, 89] = sp_s
-                z84_row = q_2row[:1, :84]
-                p_imp2 = o25_m["order25_bot_impact"].inplace_predict(q_2row)
-                z[84] = float(np.clip(p_imp2[0], 0.0, 1.0))
-                z[85] = float(np.clip(p_imp2[1], 0.0, 1.0))
-                z[86] = float(np.clip(o25_m["order25_buy_trap_3m"].inplace_predict(z84_row)[0], 0.0, 1.0))
-                z[87] = float(np.clip(o25_m["order25_sell_regret_3m"].inplace_predict(z84_row)[0], 0.0, 1.0))
+                z84_row = q_2row[0, :84]
+                from _tools.fast_numba_streamer import compile_xgb_flat_forest, eval_xgb_flat_forest_f32
+                ff_imp = _LIVE_WF_CACHE.get("_ff_o25_imp")
+                if ff_imp is None:
+                    ff_imp = compile_xgb_flat_forest([o25_m["order25_bot_impact"]])
+                    ff_tr = compile_xgb_flat_forest([o25_m["order25_buy_trap_3m"], o25_m["order25_sell_regret_3m"]])
+                    _LIVE_WF_CACHE["_ff_o25_imp"] = ff_imp
+                    _LIVE_WF_CACHE["_ff_o25_tr"] = ff_tr
+                    _LIVE_WF_CACHE["_ff_o25_o1"] = np.zeros(len(ff_imp[-1]), dtype=np.float32)
+                    _LIVE_WF_CACHE["_ff_o25_o2"] = np.zeros(len(ff_tr[-1]), dtype=np.float32)
+                ff_tr = _LIVE_WF_CACHE["_ff_o25_tr"]
+                o1, o2 = _LIVE_WF_CACHE["_ff_o25_o1"], _LIVE_WF_CACHE["_ff_o25_o2"]
+                eval_xgb_flat_forest_f32(q_2row[0], *ff_imp, o1)
+                z[84] = float(np.clip(o1[0], 0.0, 1.0))
+                eval_xgb_flat_forest_f32(q_2row[1], *ff_imp, o1)
+                z[85] = float(np.clip(o1[0], 0.0, 1.0))
+                eval_xgb_flat_forest_f32(z84_row, *ff_tr, o2)
+                z[86] = float(np.clip(o2[0], 0.0, 1.0))
+                z[87] = float(np.clip(o2[1], 0.0, 1.0))
             except Exception:
                 z[84], z[85], z[86], z[87] = 0.35, 0.36, 0.15, 0.33
         else:
@@ -1721,34 +1734,47 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float, skip_fk96: bo
             ob_p15 = next((x[1] for x in reversed(ob_hist) if (now_v8 - x[0]) >= 14.5), ob_hist[0][1])
             z[100] = float(math.tanh((ob_mid_v / max(ob_p15, 1e-4) - 1.0) * 40.0))
 
-        def _live_trades_cvd(fp_tr: Path) -> tuple[float, float]:
+        def _live_trades_cvd(fp_tr: Path, shm_venue: str) -> tuple[float, float]:
             tr_cache = _LIVE_WF_CACHE.setdefault("_tr_cvd_cache", {})
             key_t = str(fp_tr)
-            if not fp_tr.exists():
-                return 0.0, 0.0
-            try:
-                st_tr = fp_tr.stat()
-                sig_t = (st_tr.st_mtime_ns, st_tr.st_size)
-            except Exception:
-                sig_t = None
+            shm_st_d = _LIVE_WF_CACHE.setdefault("_tr_shm_st", {}).setdefault(shm_venue, {})
+            from _tools.shm_bbo_bus import read_shm_trades_delta
+            ok_shm, _, _, _, shm_recs = read_shm_trades_delta(shm_venue, shm_st_d)
             cached_t = tr_cache.get(key_t)
-            if cached_t is not None and sig_t is not None and cached_t[0] == sig_t:
+            if ok_shm and cached_t is not None and cached_t[0] == "SHM":
                 parsed_rows = cached_t[1]
+                for r_ts, _, r_q, r_ib in shm_recs:
+                    parsed_rows.append((float(r_ts), float(r_q), bool(r_ib)))
+                if len(parsed_rows) > 300 and (now_v8 - parsed_rows[0][0]) > 310.0:
+                    parsed_rows[:] = [x for x in parsed_rows if (now_v8 - x[0]) <= 305.0]
             else:
-                tr_lns = _tail_csv_last(fp_tr, 24576)
-                parsed_rows = []
-                for ln in tr_lns:
-                    ps = ln.split(",")
-                    if len(ps) >= 5:
-                        ts_t = _parse_ts_any(ps[1])
-                        try:
-                            q_t = max(0.0, float(ps[3]))
-                        except Exception:
-                            continue
-                        is_b = ps[4].strip().lower() in ("buy", "bid", "b")
-                        parsed_rows.append((ts_t, q_t, is_b))
-                if sig_t is not None:
-                    tr_cache[key_t] = (sig_t, parsed_rows)
+                if not fp_tr.exists():
+                    if not ok_shm:
+                        return 0.0, 0.0
+                    parsed_rows = [(float(r_ts), float(r_q), bool(r_ib)) for r_ts, _, r_q, r_ib in shm_recs]
+                    tr_cache[key_t] = ("SHM", parsed_rows)
+                else:
+                    try:
+                        st_tr = fp_tr.stat()
+                        sig_t = (st_tr.st_mtime_ns, st_tr.st_size)
+                    except Exception:
+                        sig_t = None
+                    if cached_t is not None and sig_t is not None and cached_t[0] == sig_t:
+                        parsed_rows = cached_t[1]
+                    else:
+                        tr_lns = _tail_csv_last(fp_tr, 24576)
+                        parsed_rows = []
+                        for ln in tr_lns:
+                            ps = ln.split(",")
+                            if len(ps) >= 5:
+                                ts_t = _parse_ts_any(ps[1])
+                                try:
+                                    q_t = max(0.0, float(ps[3]))
+                                except Exception:
+                                    continue
+                                parsed_rows.append((ts_t, q_t, ps[4].strip().lower() in ("buy", "bid", "b")))
+                        if sig_t is not None or ok_shm:
+                            tr_cache[key_t] = ("SHM" if ok_shm else sig_t, parsed_rows)
             b60 = s60 = b300 = s300 = 0.0
             for ts_t, q_t, is_b in parsed_rows:
                 age_t = now_v8 - ts_t
@@ -1763,55 +1789,62 @@ def build_live_hybrid_market_obs_40d(trader, b1: float, a1: float, skip_fk96: bo
                             s60 += q_t
             return float(np.clip((b60 - s60) / (b60 + s60 + 200.0), -1.0, 1.0)), float(np.clip((b300 - s300) / (b300 + s300 + 800.0), -1.0, 1.0))
 
-        z[98], z[99] = _live_trades_cvd(rt_dir / "prlusdt_gate" / "trades_gate.csv")
-        z[101], z[102] = _live_trades_cvd(rt_dir / "prlusdt_ourbit" / "trades_ourbit.csv")
+        z[98], z[99] = _live_trades_cvd(rt_dir / "prlusdt_gate" / "trades_gate.csv", "gate")
+        z[101], z[102] = _live_trades_cvd(rt_dir / "prlusdt_ourbit" / "trades_ourbit.csv", "ourbit")
 
         lead_m = 0.5 * (gt_mid_v + ob_mid_v) if (gt_ok and ob_ok) else (gt_mid_v if gt_ok else (ob_mid_v if ob_ok else st_mid))
         z[103] = float(math.tanh(((lead_m - st_mid) / st_mid) * 35.0))
 
-        # 2) Binance Macro (BTC + NEAR)
-        bm_lns = _tail_csv_last(rt_dir / "macro_binance" / "binance_macro.csv", 4096)
-        if bm_lns:
-            ps = bm_lns[-1].split(",")
-            if len(ps) >= 8:
-                t_bm = _parse_ts_any(ps[0])
-                if (now_v8 - t_bm) <= 30.0:
+        # 2) Binance Macro (BTC + NEAR) via SHM with CSV fallback
+        from _tools.shm_bbo_bus import read_shm_macro, read_shm_l2
+        shm_m = read_shm_macro(max_age_s=30.0)
+        btc_v, near_v = (float(shm_m[2]), float(shm_m[6])) if shm_m is not None else (0.0, 0.0)
+        if btc_v <= 1.0 or near_v <= 1e-3:
+            bm_lns = _tail_csv_last(rt_dir / "macro_binance" / "binance_macro.csv", 4096)
+            if bm_lns:
+                ps = bm_lns[-1].split(",")
+                if len(ps) >= 8 and (now_v8 - _parse_ts_any(ps[0])) <= 30.0:
                     try:
                         btc_v, near_v = float(ps[3]), float(ps[7])
-                        if btc_v > 1.0 and near_v > 1e-3:
-                            bm_hist.append((now_v8, btc_v, near_v))
-                            bm_hist[:] = [x for x in bm_hist if (now_v8 - x[0]) <= 920.0]
-                            btc_60 = next((x[1] for x in reversed(bm_hist) if (now_v8 - x[0]) >= 59.5), bm_hist[0][1])
-                            btc_900 = next((x[1] for x in reversed(bm_hist) if (now_v8 - x[0]) >= 899.5), bm_hist[0][1])
-                            nr_60 = next((x[2] for x in reversed(bm_hist) if (now_v8 - x[0]) >= 59.5), bm_hist[0][2])
-                            nr_900 = next((x[2] for x in reversed(bm_hist) if (now_v8 - x[0]) >= 899.5), bm_hist[0][2])
-                            z[104] = float(math.tanh((btc_v / max(btc_60, 1.0) - 1.0) * 120.0))
-                            z[105] = float(math.tanh((btc_v / max(btc_900, 1.0) - 1.0) * 50.0))
-                            z[106] = float(math.tanh((near_v / max(nr_60, 1e-3) - 1.0) * 80.0))
-                            z[107] = float(math.tanh((near_v / max(nr_900, 1e-3) - 1.0) * 35.0))
+                    except Exception:
+                        btc_v, near_v = 0.0, 0.0
+        if btc_v > 1.0 and near_v > 1e-3:
+            bm_hist.append((now_v8, btc_v, near_v))
+            bm_hist[:] = [x for x in bm_hist if (now_v8 - x[0]) <= 920.0]
+            btc_60 = next((x[1] for x in reversed(bm_hist) if (now_v8 - x[0]) >= 59.5), bm_hist[0][1])
+            btc_900 = next((x[1] for x in reversed(bm_hist) if (now_v8 - x[0]) >= 899.5), bm_hist[0][1])
+            nr_60 = next((x[2] for x in reversed(bm_hist) if (now_v8 - x[0]) >= 59.5), bm_hist[0][2])
+            nr_900 = next((x[2] for x in reversed(bm_hist) if (now_v8 - x[0]) >= 899.5), bm_hist[0][2])
+            z[104] = float(math.tanh((btc_v / max(btc_60, 1.0) - 1.0) * 120.0))
+            z[105] = float(math.tanh((btc_v / max(btc_900, 1.0) - 1.0) * 50.0))
+            z[106] = float(math.tanh((near_v / max(nr_60, 1e-3) - 1.0) * 80.0))
+            z[107] = float(math.tanh((near_v / max(nr_900, 1e-3) - 1.0) * 35.0))
+
+        # 3) SafeTrade L50/L500 Deep Profile via SHM with CSV fallback
+        z[110] = 1.0
+        shm_st = read_shm_l2("safetrade")
+        if shm_st is not None:
+            cb2_v, cb6_v = float(shm_st[210]), float(shm_st[213])
+            ca2_v, ca5_v = float(shm_st[217]), float(shm_st[219])
+            ww_px_v, ww_qt_v = float(shm_st[220]), float(shm_st[221])
+        else:
+            cb2_v = cb6_v = ca2_v = ca5_v = ww_px_v = ww_qt_v = 0.0
+            st_lns = _tail_csv_last(rt_dir / "prlusdt" / "depth.csv", 6144)
+            if st_lns:
+                ps = st_lns[-1].split(",")
+                if len(ps) >= 223:
+                    try:
+                        cb2_v, cb6_v = float(ps[209] or 0.0), float(ps[212] or 0.0)
+                        ca2_v, ca5_v = float(ps[216] or 0.0), float(ps[218] or 0.0)
+                        ww_px_v, ww_qt_v = float(ps[219] or 0.0), float(ps[220] or 0.0)
                     except Exception:
                         pass
-
-        # 3) SafeTrade L50/L500 Deep Profile & Work-Zone Protective Wall (223-col CSV)
-        st_lns = _tail_csv_last(rt_dir / "prlusdt" / "depth.csv", 6144)
-        z[110] = 1.0
-        if st_lns:
-            ps = st_lns[-1].split(",")
-            if len(ps) >= 223:
-                try:
-                    cb2_v = float(ps[209] or 0.0)
-                    cb6_v = float(ps[212] or 0.0)
-                    ca2_v = float(ps[216] or 0.0)
-                    ca5_v = float(ps[218] or 0.0)
-                    ww_px_v = float(ps[219] or 0.0)
-                    ww_qt_v = float(ps[220] or 0.0)
-                    z[108] = float(np.clip((cb2_v - ca2_v) / (cb2_v + ca2_v + 500.0), -1.0, 1.0))
-                    z[109] = float(np.clip((cb6_v - ca5_v) / (cb6_v + ca5_v + 1000.0), -1.0, 1.0))
-                    if 1e-4 < ww_px_v < b1 and ww_qt_v > 1.0:
-                        z[110] = float(np.clip((b1 - ww_px_v) / (b1 * 0.06), 0.0, 1.5))
-                        z[111] = float(math.tanh(math.log1p(ww_px_v * ww_qt_v / 1000.0) / 4.0))
-                except Exception:
-                    pass
+        if (cb2_v + ca2_v + cb6_v + ca5_v) > 0.0 or ww_qt_v > 0.0:
+            z[108] = float(np.clip((cb2_v - ca2_v) / (cb2_v + ca2_v + 500.0), -1.0, 1.0))
+            z[109] = float(np.clip((cb6_v - ca5_v) / (cb6_v + ca5_v + 1000.0), -1.0, 1.0))
+            if 1e-4 < ww_px_v < b1 and ww_qt_v > 1.0:
+                z[110] = float(np.clip((b1 - ww_px_v) / (b1 * 0.06), 0.0, 1.5))
+                z[111] = float(math.tanh(math.log1p(ww_px_v * ww_qt_v / 1000.0) / 4.0))
 
     if MKT_DIM_ORDER3 >= 128:
         l98_ext16 = _eval_l98_stationary_16d_live(trader, b1, a1)
@@ -2016,8 +2049,9 @@ def _append_l103_full_knowledge_and_l500_live(z_128: np.ndarray, trader, b1: flo
         st_tr_p = rt_dir / "prlusdt" / "trades.csv"
         a_1h_1s = 1.0 - math.exp(-1.0 / 3600.0)
         a_24h_1s = 1.0 - math.exp(-1.0 / 86400.0)
+        use_fast_tr_ema = bool(skip_fk96) and bool(_L103_WHITE_CACHE.get("st_tr_warmed", False))
 
-        if st_tr_p.exists():
+        if st_tr_p.exists() and not use_fast_tr_ema:
             sec_buckets: dict[int, tuple[float, float, float]] = {}
             try:
                 sz_t = st_tr_p.stat().st_size
@@ -2089,10 +2123,18 @@ def _append_l103_full_knowledge_and_l500_live(z_128: np.ndarray, trader, b1: flo
                 _L103_WHITE_CACHE["buy_1h"] = b_cur
                 _L103_WHITE_CACHE["tot_24h"] = t_cur
                 _L103_WHITE_CACHE["ema_sec"] = now_s
+            _L103_WHITE_CACHE["st_tr_warmed"] = True
         else:
             sv_1s = float(raw_feats.get("ST_sell_vol", raw_feats.get("ST_sell_vol_1s", 0.0)) or 0.0)
             bv_1s = float(raw_feats.get("ST_buy_vol", raw_feats.get("ST_buy_vol_1s", 0.0)) or 0.0)
-            if now_s != prev_ema_s:
+            if now_s > prev_ema_s:
+                gap_s = min(300, max(1, now_s - prev_ema_s)) if prev_ema_s > 0 else 1
+                if gap_s > 1:
+                    d1_g = math.exp(-(gap_s - 1) / 3600.0)
+                    d24_g = math.exp(-(gap_s - 1) / 86400.0)
+                    _L103_WHITE_CACHE["sell_1h"] = float(_L103_WHITE_CACHE["sell_1h"]) * d1_g
+                    _L103_WHITE_CACHE["buy_1h"] = float(_L103_WHITE_CACHE["buy_1h"]) * d1_g
+                    _L103_WHITE_CACHE["tot_24h"] = float(_L103_WHITE_CACHE["tot_24h"]) * d24_g
                 _L103_WHITE_CACHE["sell_1h"] = (1.0 - a_1h_1s) * float(_L103_WHITE_CACHE["sell_1h"]) + a_1h_1s * (sv_1s * 3600.0)
                 _L103_WHITE_CACHE["buy_1h"] = (1.0 - a_1h_1s) * float(_L103_WHITE_CACHE["buy_1h"]) + a_1h_1s * (bv_1s * 3600.0)
                 _L103_WHITE_CACHE["tot_24h"] = (1.0 - a_24h_1s) * float(_L103_WHITE_CACHE["tot_24h"]) + a_24h_1s * ((sv_1s + bv_1s) * float(b1) * 86400.0)
